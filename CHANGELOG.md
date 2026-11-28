@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.89.0] — 2026-11-28
+
+### Added
+- **Person-targeted rules are recognised and refused locally.** A policy
+  can now be narrowed to specific humans or to Groups of humans (the
+  human analog of agent Collections). Those rules are enforced at the
+  gateway, the browser govern path and the MCP proxy — the control
+  points that can name the caller — and are **never** served to the
+  local evaluator, because `set_context(end_user_id=…)` is by
+  convention a hash and most callers set nothing at all. `PolicyRule`
+  gains `person_emails` / `people_group_ids` / `target_scoped` so an SDK
+  built against a newer platform can recognise such a rule and drop it
+  at cache-load time instead of guessing. No behaviour change for any
+  org that does not use the feature.
+
+### Changed
+- `_scope_filter` now also drops a rule whose targets have all been
+  removed but which the platform records as deliberately narrowed
+  (`target_scoped`). Previously such a rule would have read as "no
+  `agent_ids` ⇒ applies to everything" and silently widened to the whole
+  org. Untargeted rules — every rule that existed before this release —
+  are unaffected.
+- **The MCP gate honours the same widening guard.** `_scope_rules` now
+  drops an emptied `target_scoped` rule instead of treating it as
+  org-wide, so a rule whose targeted MCP server was deleted matches
+  nobody on the SDK side too. This matches the server-side MCP proxy,
+  which previously ignored the MCP-server axis entirely.
+- **The platform now puts `target_scoped` on the wire.** `GET
+  /v1/sdk/policies` carries the flag on every rule so this release can
+  tell "never narrowed" (empty targets ⇒ everyone) from "narrowed, then
+  emptied" (empty targets ⇒ nobody). Platforms older than this release
+  omit the field, and the SDK's default of `false` keeps their rules
+  behaving exactly as before — so mixing SDK and platform versions in
+  either direction is safe. Matches-nobody rules are also withheld from
+  the feed entirely, which protects SDKs that predate the field.
+
+---
+
 ## [0.88.0] — 2026-11-24
 
 ### Added

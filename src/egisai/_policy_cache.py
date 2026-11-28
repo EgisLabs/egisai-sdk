@@ -145,6 +145,21 @@ def _to_rule(d: dict) -> PolicyRule:
         mcp_server_ids = tuple(
             str(x).strip().lower() for x in raw_mcp_ids if x
         )
+    # Human targeting (platform 0195). Parsed so a rule carrying it is
+    # *recognisable*, not enforceable — see ``_scope_filter`` in
+    # ``_evaluator``, which drops such a rule before evaluation.
+    raw_person_emails = d.get("person_emails")
+    person_emails: tuple[str, ...] = ()
+    if raw_person_emails is not None:
+        person_emails = tuple(
+            str(x).strip().lower() for x in raw_person_emails if x
+        )
+    raw_people_group_ids = d.get("people_group_ids")
+    people_group_ids: tuple[str, ...] = ()
+    if raw_people_group_ids is not None:
+        people_group_ids = tuple(
+            str(x).strip().lower() for x in raw_people_group_ids if x
+        )
     raw_id = d.get("id")
     rule_id: str | None = (
         None if raw_id is None or raw_id == "" else str(raw_id)
@@ -173,6 +188,9 @@ def _to_rule(d: dict) -> PolicyRule:
         phase=phase,
         applies_to=applies_to,
         mcp_server_ids=mcp_server_ids,
+        person_emails=person_emails,
+        people_group_ids=people_group_ids,
+        target_scoped=bool(d.get("target_scoped", False)),
         semantic_patterns=_parse_semantic_patterns(d.get("semantic_patterns")),
         version=_parse_rule_version(d.get("version")),
     )

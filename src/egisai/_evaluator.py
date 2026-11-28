@@ -226,9 +226,30 @@ def _scope_filter(rules: list, agent_id: str) -> list:
     Empty / missing ``agent_ids`` means "applies to all". When
     ``agent_id`` is unknown, targeted rules are skipped to avoid
     enforcing a rule on the wrong agent.
+
+    Human-targeted rules are dropped here unconditionally. The platform
+    does not send them (they are server-only in v1), but an older
+    platform or a hand-rolled wire payload could, and the local
+    evaluator has no reliable view of who is calling: ``end_user_id`` is
+    by convention a hash, and most callers set nothing. Enforcing one
+    here would apply a single person's rule to every caller in the
+    customer's process — the exact failure this whole feature is built
+    to avoid.
     """
     out = []
     for r in rules:
+        if getattr(r, "person_emails", ()) or getattr(
+            r, "people_group_ids", ()
+        ):
+            continue
+        # A rule the platform narrowed but whose targets have all gone
+        # matches nobody. Without this, an emptied rule would read as
+        # "no agent_ids ⇒ applies to all" and silently widen.
+        if getattr(r, "target_scoped", False) and not (
+            getattr(r, "agent_ids", ())
+            or getattr(r, "mcp_server_ids", ())
+        ):
+            continue
         targets = tuple(getattr(r, "agent_ids", ()) or ())
         if not targets:
             out.append(r)

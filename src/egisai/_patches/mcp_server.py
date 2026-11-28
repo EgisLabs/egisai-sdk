@@ -275,6 +275,12 @@ def _scope_rules(rules: list, server_id: str | None) -> list:
       org-wide — it applies to both agents and MCP servers.
     * A rule scoped to agents only (``agent_ids`` set, no
       ``mcp_server_ids``) does NOT apply on the MCP side.
+    * A rule the platform marked ``target_scoped`` with no targets left
+      matches **nobody** — it was narrowed and then lost its targets, so
+      treating it as org-wide would silently widen it.
+
+    An unidentified server (``server_id`` is ``None``) admits no
+    MCP-targeted rule: unknown is never "all".
     """
     sid = (server_id or "").strip().lower()
     out = []
@@ -284,6 +290,9 @@ def _scope_rules(rules: list, server_id: str | None) -> list:
         if mcp_ids:
             if sid and sid in mcp_ids:
                 out.append(r)
+        elif getattr(r, "target_scoped", False) and not agent_ids:
+            # Narrowed, and every target is gone ⇒ matches nobody.
+            continue
         elif not agent_ids:
             out.append(r)
     return out

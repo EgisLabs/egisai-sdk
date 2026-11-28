@@ -79,6 +79,21 @@ class PolicyRule:
     # When non-empty, the MCP-server gate only applies this rule to
     # the listed server UUIDs. Has no effect on agent-side evaluation.
     mcp_server_ids: tuple[str, ...] = field(default=())
+    # Human targeting (platform 0195). Present ONLY so an SDK built
+    # against a newer platform can recognise — and refuse — a rule the
+    # platform should never have sent. The local evaluator cannot
+    # identify a person reliably (``set_context(end_user_id=…)`` is by
+    # convention a hash, and many callers set nothing), so a rule with
+    # either of these set is dropped at cache-load time rather than
+    # risked. The gateway, browser govern path and MCP proxy do identify
+    # the person and enforce it there.
+    person_emails: tuple[str, ...] = field(default=())
+    people_group_ids: tuple[str, ...] = field(default=())
+    #: True once the platform narrowed the rule. Mirrors the platform's
+    #: ``target_scoped`` so the SDK can distinguish "applies to everyone"
+    #: from "was narrowed and lost its targets" — the latter matches
+    #: nobody.
+    target_scoped: bool = False
     # Detect/exclude example sentences for the local MiniLM gate.
     # Empty ⇒ fail open to the LLM judge. Wire sibling field, not
     # inside ``config``.
