@@ -338,9 +338,47 @@ def _append_step_unlocked(
     step = _make_run_step(ctx, seq=seq, kind=kind, event=event, started_at=sta, ended_at=end)
     ctx.steps.append(step)
     ctx.worst_verdict = _worse(ctx.worst_verdict, step.verdict)
-    if seq == 0 and ctx.prompt_text is None:
-        ctx.prompt_text = event.get("prompt_preview")
+    _adopt_prompt_preview(ctx, event, kind=kind)
     return step
+
+
+def _adopt_prompt_preview(
+    ctx: RunContext, event: dict[str, Any], *, kind: StepKind
+) -> None:
+    """Adopt this step's ``prompt_preview`` as the Run's headline prompt.
+
+    The Run's ``prompt_text`` is rendered on the dashboard as *"what
+    kicked this task off"*, so it must be a real prompt — never a
+    side-effect artifact of whichever step happened to land first.
+
+    Two guards make that true:
+
+    * **Only ``model_call`` steps qualify.** A ``tool_call`` step
+      ships its ``prompt_preview`` as the **label-redacted JSON tool
+      arguments** (see ``_common._label_redact_tool_input``). Adopting
+      those would paint ``{"account_id": "…"}`` in the "Prompt
+      received" box for any run whose first step was a tool call — a
+      tool-argument blob masquerading as the user's ask.
+    * **Blank previews never win.** Framework patches open a Run with
+      no prompt (compliance rule #5 — raw text isn't sanitized yet),
+      and some tool-only turns legitimately carry an empty string.
+      Adopting ``""`` would permanently pin the Run's prompt to empty
+      because the ``is None`` check can never fire again.
+
+    The first *qualifying* step wins and later steps never overwrite
+    it: on a multi-turn agentic loop the headline should be the
+    opening ask, not the tenth turn's follow-up.
+
+    Pre-redacted by construction — callers pass what
+    ``_safe_text_preview`` produced, so nothing raw is stored here.
+    """
+    if ctx.prompt_text is not None:
+        return
+    if kind != "model_call":
+        return
+    preview = event.get("prompt_preview")
+    if isinstance(preview, str) and preview.strip():
+        ctx.prompt_text = preview
 
 
 def append_step(
@@ -440,6 +478,12 @@ def finalize_or_append_model_call_step(
             step.tool_name = event.get("tool_name")
             step.event = _stamp_step_event(ctx, event, seq=0, kind="model_call")
             ctx.worst_verdict = _run_worst_verdict_from_steps(ctx)
+            # The placeholder step was appended before the terminal
+            # event existed, so its ``prompt_preview`` may have been
+            # absent (or a tool-argument blob from a co-resident tool
+            # step). Re-run the adoption rule now that the real
+            # model_call payload is in hand.
+            _adopt_prompt_preview(ctx, event, kind="model_call")
         else:
             step = _append_step_unlocked(
                 ctx,

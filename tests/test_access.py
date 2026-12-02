@@ -258,6 +258,17 @@ def test_report_fires_once_per_bundle(monkeypatch: Any) -> None:
 
 
 def test_failed_report_clears_cache_for_retry(monkeypatch: Any) -> None:
+    """A failed report must be retryable — but rate-limited.
+
+    The original contract was "evict the hash so the next sighting
+    retries". That is still true, but a *successful* cache eviction
+    alone meant an endpoint that permanently rejected the bundle cost
+    one daemon thread + one HTTP round-trip on EVERY governed call.
+    The negative cache (``_access_backoff``) now sits on top: the
+    eviction still happens, and the retry fires as soon as the window
+    expires. See ``test_access_report_resilience.py`` for the full
+    backoff contract.
+    """
     reset_access_cache()
     attempts: list[int] = []
 
@@ -272,10 +283,19 @@ def test_failed_report_clears_cache_for_retry(monkeypatch: Any) -> None:
 
     maybe_report_access("agent-2", _OPENAI_V1)
     _drain_threads()
-    # First attempt failed → cache evicted → same bundle retries.
+    # Failed → the reported-hash entry is cleared so a retry is possible.
+    assert access._reported.get("agent-2") is None
+
+    # The retry is suppressed *inside* the backoff window (that's the
+    # fix), then fires once the window expires.
     maybe_report_access("agent-2", _OPENAI_V1)
     _drain_threads()
-    assert len(attempts) == 2
+    assert len(attempts) == 1, "backoff window did not suppress the retry"
+
+    access._access_backoff.pop("agent-2", None)
+    maybe_report_access("agent-2", _OPENAI_V1)
+    _drain_threads()
+    assert len(attempts) == 2, "cache eviction must leave the bundle retryable"
 
 
 def test_no_report_without_agent_or_tools() -> None:

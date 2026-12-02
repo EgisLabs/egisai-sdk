@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.89.1] — 2026-12-01
+
+### Fixed
+- **The Run's headline prompt is now the real ask, never a tool-argument
+  blob or a blank.** `runs.prompt_text` — the dashboard's "Prompt
+  received" box — was filled by whichever step happened to land at
+  `seq == 0`. Three states were wrong: a leading `tool_call` step
+  stamped its label-redacted JSON **arguments** in as if they were the
+  user's prompt; an empty-string preview pinned the column to `""`
+  permanently (the guard was `is None`); and the in-place finalize path
+  (`claude_agent_sdk`'s placeholder → terminal swap) never re-ran the
+  adoption rule at all. Adoption is now restricted to `model_call`
+  steps, blanks are ignored, the first qualifying step wins for the
+  life of the Run, and the finalize path re-runs the rule once the
+  terminal payload is known.
+
+- **`run.end`'s prompt preview is no longer discarded on ingest.**
+  The SDK has always shipped `prompt_preview` on `run.end` — the one
+  envelope guaranteed to arrive — but `_apply_run_end` copied totals,
+  verdict, model and error and dropped it. Any run whose opening
+  `run.step` carried no preview (a tool-only turn, an overflow-dropped
+  first step, a two-emission patch) therefore showed "No prompt preview
+  captured for this run" forever. Ingest now backfills `prompt_text`
+  fill-if-NULL.
+
+- **A failed audit flush no longer deletes the batch.** `_drain`
+  removed events from the queue and `post_events` swallowed every
+  failure, so a single 500, timeout or DNS blip silently destroyed up
+  to `flush_batch_size` audit rows — the worst possible loss for a
+  compliance product. `post_events` now reports success/failure and the
+  flush worker re-queues a failed batch ahead of newer events, backs
+  off one interval, and counts any overflow on `diagnostics()`.
+
+- **Access-inventory reports are rate-limited after a failure.** The
+  report is deliberately fail-open, but "fail open" had been
+  implemented as "retry forever": a bundle the backend kept rejecting
+  cost one daemon thread and one HTTP round-trip on every governed
+  call. A per-agent negative cache (`EGISAI_ACCESS_REPORT_BACKOFF_SECS`,
+  default 60 s) now sits on top of the existing hash-eviction, mirroring
+  the identity resolver's backoff.
+
+- **`prune_merged_items` lets a removed capability actually disappear.**
+  Merge-mode reporting is a monotonic union so multi-source
+  declarations converge instead of flip-flopping. The side effect was
+  that a deleted tool stayed advertised forever — the union still held
+  it and the backend honours full-bundle semantics, so it appeared as a
+  live capability on the Access tab. Frameworks that re-read their
+  complete option bundle can now prune stale entries.
+
+- **The access caches are bounded.** `_reported` / `_merged_items` were
+  keyed by agent and lived for the process lifetime; a long-lived worker
+  serving many agents grew them without limit. They now share a 4096-
+  agent backstop that resets in lockstep (a dangling merge union would
+  otherwise restore a stale capability set).
+
+- **Claude Agent SDK non-string prompts keep their preview.** Both
+  `query()` call sites did `prompt if isinstance(prompt, str) else ""`,
+  so every caller using the streaming-input form (an async iterable or
+  a pre-materialised message list) shipped an EMPTY preview. A tolerant
+  `_prompt_preview_text` now reads strings and message lists, and
+  degrades to `""` for a single-pass async iterator rather than
+  consuming the customer's stream.
+
+---
+
 ## [0.89.0] — 2026-11-28
 
 ### Added

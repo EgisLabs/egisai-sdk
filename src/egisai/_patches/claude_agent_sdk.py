@@ -435,6 +435,39 @@ def _wrap_create_sdk_mcp_server(orig: Any) -> Any:
     return wrapped
 
 
+def _prompt_preview_text(prompt: Any) -> str:
+    """Best-effort text of a ``query()`` / ``client.query()`` prompt.
+
+    The Claude Agent SDK accepts a plain string OR an async iterable of
+    message dicts (the streaming-input form). The pre-0.90 code did
+    ``prompt if isinstance(prompt, str) else ""``, so every
+    streaming-input caller shipped an EMPTY ``prompt_preview`` — the
+    dashboard then had nothing to display for the run's headline prompt
+    even though the SDK had the content in hand.
+
+    We cannot consume an async iterator here without breaking the
+    customer's stream (it is single-pass), so for the iterable form we
+    fall back to reading a ``text``/``content`` attribute off the first
+    message only when it is already a plain dict that was materialised
+    by the caller. Anything else degrades to ``""`` — never raises, and
+    never consumes the iterator.
+    """
+    if isinstance(prompt, str):
+        return prompt
+    # A list of message dicts (some callers pre-materialise).
+    if isinstance(prompt, (list, tuple)):
+        chunks: list[str] = []
+        for item in prompt:
+            if isinstance(item, str):
+                chunks.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str):
+                    chunks.append(text)
+        return "\n".join(c for c in chunks if c)
+    return ""
+
+
 def _derive(self_or_first: Any, *args: Any, **kwargs: Any) -> IdentityRecord | None:
     """Build a Tier-2B identity from ``ClaudeAgentOptions``."""
     opts = _options_for(self_or_first, kwargs)
@@ -2600,7 +2633,7 @@ def _wrap_client_query(orig: Any) -> Any:
             record = None
 
         model = _model_for(self, kwargs) or "claude"
-        prompt_text = prompt if isinstance(prompt, str) else ""
+        prompt_text = _prompt_preview_text(prompt)
         # Use ``input`` (not ``prompt``) as the payload key so the
         # shared ``mutate_prompt_text`` helper picks it up when a
         # sanitize verdict fires (see ``_evaluator.mutate_prompt_text``
@@ -3084,7 +3117,7 @@ def _wrap_module_query(orig: Any) -> Any:
                 model = ""
         model = model or "claude"
 
-        prompt_text = prompt if isinstance(prompt, str) else ""
+        prompt_text = _prompt_preview_text(prompt)
         payload: dict[str, Any] = {"input": prompt_text, "options": options}
 
         prev_source = get_source()
