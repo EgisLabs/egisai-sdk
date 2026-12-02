@@ -51,7 +51,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
+import time
 import weakref
 from typing import Any
 
@@ -74,7 +76,36 @@ _reported: dict[str, str] = {}
 # union keeps the bundle hash stable instead of flip-flopping between
 # per-source hashes (which would re-report every turn).
 _merged_items: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+# ``agent_id -> monotonic deadline`` — the negative cache for a
+# *failed* inventory report. ``_reported`` only ever holds successes,
+# so without this a bundle the backend keeps rejecting (a 4xx from an
+# older backend, a schema mismatch, an org whose API key lost the
+# scope) retries on EVERY governed call: one daemon thread + one HTTP
+# round-trip per call, forever. That is the exact outage shape the
+# identity resolver's ``_ensure_backoff`` exists to prevent, and this
+# is its twin. An agent absent from the map retries immediately, so
+# the first fix after a deploy is picked up on the very next call.
+_access_backoff: dict[str, float] = {}
 _lock = threading.Lock()
+
+#: Retry window after a failed report. Long enough that a persistent
+#: rejection costs ~1 attempt/minute instead of 1-per-call, short
+#: enough that a transient control-plane blip self-heals without a
+#: process restart. Mirrors ``_auto_agent._ENSURE_BACKOFF_S`` on
+#: purpose — the two failure modes look identical to an operator.
+_ACCESS_BACKOFF_S = 60.0
+_ACCESS_BACKOFF_ENV = "EGISAI_ACCESS_REPORT_BACKOFF_SECS"
+#: Bound on the negative cache. Identity is per-agent (not per-bundle)
+#: so this can only grow with the number of distinct agents a process
+#: talks to — 2048 comfortable covers a shared worker.
+_ACCESS_BACKOFF_MAX_ENTRIES = 2048
+#: Bound on ``_merged_items`` / ``_reported``. Those dicts are keyed by
+#: agent id and otherwise live for the process lifetime; a long-lived
+#: worker serving many agents would grow them without limit. 4096 is
+#: far above any realistic fleet size for one process, so normal use
+#: never evicts and the cap only fires as a memory backstop.
+_ACCESS_CACHE_MAX_AGENTS = 4096
+
 
 # In-process SDK MCP server instance -> metadata of the tools it
 # registered. Populated by the ``claude_agent_sdk`` patch's
@@ -578,14 +609,86 @@ def _report(agent_id: str, items: list[dict[str, Any]], bundle_hash: str) -> Non
             agent_id=agent_id, items=items, bundle_hash=bundle_hash
         )
     except Exception as exc:  # noqa: BLE001
-        # Fail open + allow a retry on the next bundle sighting.
+        # Fail open + arm the negative cache so a backend that keeps
+        # rejecting this bundle costs ~one attempt per window instead
+        # of one daemon thread + HTTP round-trip per governed call.
         with _lock:
             if _reported.get(agent_id) == bundle_hash:
                 del _reported[agent_id]
+        _note_access_failure(agent_id)
         LOGGER.debug(
             "access report failed for agent %s: %s",
             agent_id,
             exc.__class__.__name__,
+        )
+
+
+def _access_backoff_secs() -> float:
+    """How long to wait before retrying a failed inventory report."""
+    raw = os.environ.get(_ACCESS_BACKOFF_ENV)
+    if raw is None or not raw.strip():
+        return _ACCESS_BACKOFF_S
+    try:
+        return max(0.0, float(raw.strip()))
+    except ValueError:
+        return _ACCESS_BACKOFF_S
+
+
+def _in_access_backoff(agent_id: str) -> bool:
+    """True while this agent's inventory report is being backed off.
+
+    Reads the plain dict without the lock — a stale read only costs
+    one redundant attempt, and keeping the hot path lock-free is the
+    whole point (same trade-off as ``_auto_agent._in_ensure_backoff``).
+    """
+    deadline = _access_backoff.get(agent_id)
+    if deadline is None:
+        return False
+    if time.monotonic() >= deadline:
+        _access_backoff.pop(agent_id, None)
+        return False
+    return True
+
+
+def _note_access_failure(agent_id: str) -> None:
+    """Record that reporting ``agent_id``'s inventory just failed."""
+    backoff = _access_backoff_secs()
+    if backoff <= 0:
+        return
+    with _lock:
+        now = time.monotonic()
+        if len(_access_backoff) >= _ACCESS_BACKOFF_MAX_ENTRIES:
+            for key in [k for k, v in _access_backoff.items() if now >= v]:
+                _access_backoff.pop(key, None)
+            if len(_access_backoff) >= _ACCESS_BACKOFF_MAX_ENTRIES:
+                _access_backoff.clear()
+        _access_backoff[agent_id] = now + backoff
+
+
+def _evict_if_oversized() -> None:
+    """Bound the per-agent caches; called with ``_lock`` held.
+
+    Normal use never reaches the cap (one process rarely talks to
+    4096 distinct agents), so this is purely a memory backstop for a
+    long-lived worker. The negative cache is pruned of expired
+    entries first; only if that frees nothing do we drop the whole
+    map — same escalation ``_auto_agent`` uses, because a needless
+    re-report is cheap and unbounded growth is not.
+    """
+    if len(_reported) <= _ACCESS_CACHE_MAX_AGENTS:
+        return
+    now = time.monotonic()
+    for key in [k for k, v in _access_backoff.items() if now >= v]:
+        _access_backoff.pop(key, None)
+    if len(_reported) > _ACCESS_CACHE_MAX_AGENTS:
+        # Keep the merge unions in step with ``_reported`` — a union
+        # whose agent was evicted would still be read on the next
+        # report and silently restore a stale capability set.
+        _reported.clear()
+        _merged_items.clear()
+        LOGGER.debug(
+            "access cache exceeded %d agents — reset (bounded memory)",
+            _ACCESS_CACHE_MAX_AGENTS,
         )
 
 
@@ -599,6 +702,41 @@ def _richer(new: dict[str, Any], old: dict[str, Any]) -> bool:
     if new.get("schema_hash") and not old.get("schema_hash"):
         return True
     return bool(new.get("description")) and not old.get("description")
+
+
+def prune_merged_items(agent_id: str, present: list[dict[str, Any]]) -> None:
+    """Drop merge-union entries the agent no longer declares.
+
+    Merge mode is a *monotonic union* by design — it keeps the bundle
+    hash stable while several declaration sources report across a
+    turn. The side effect is that a capability can never disappear:
+    an agent that drops a tool keeps advertising it forever, because
+    the union still holds the stale entry and every later report
+    re-ships it. The backend honours full-bundle semantics (it
+    tombstones anything absent), so the stale entry genuinely lands
+    as a live capability on the Access tab.
+
+    Callers that know the complete current bundle (a framework patch
+    re-reading ``options`` on a new turn) can call this with that
+    bundle; every union entry whose ``(kind, name)`` is absent is
+    dropped, and the next report ships the shrunken set.
+
+    Idempotent and cheap: one set build + one dict walk under the
+    lock, no HTTP.
+    """
+    if not agent_id:
+        return
+    keep = {
+        (entry.get("kind"), entry.get("name"))
+        for entry in present
+        if isinstance(entry, dict)
+    }
+    with _lock:
+        union = _merged_items.get(agent_id)
+        if not union:
+            return
+        for key in [k for k in union if k not in keep]:
+            union.pop(key, None)
 
 
 def maybe_report_access_items(
@@ -619,12 +757,18 @@ def maybe_report_access_items(
     ships the union of everything seen for the agent so the bundle
     hash converges instead of flip-flopping per source (which would
     re-report every turn). Name-only sightings never downgrade rich
-    entries (see :func:`_richer`).
+    entries (see :func:`_richer`); :func:`prune_merged_items` is the
+    escape hatch when a source knows the bundle genuinely shrank.
 
     Hot-path contract: steady state is one dict lookup; the report
     thread only spawns when the bundle hash is new for this agent.
     """
     if not agent_id or not items:
+        return
+    # Negative cache: a backend that keeps rejecting this bundle must
+    # not cost one thread + round-trip per call. Checked before the
+    # hash work so the backed-off path is a single dict read.
+    if _in_access_backoff(agent_id):
         return
     try:
         with _lock:
@@ -642,6 +786,7 @@ def maybe_report_access_items(
             if _reported.get(agent_id) == digest:
                 return
             _reported[agent_id] = digest
+            _evict_if_oversized()
         threading.Thread(
             target=_report,
             args=(agent_id, report_items, digest),
@@ -678,3 +823,4 @@ def reset_access_cache() -> None:
     with _lock:
         _reported.clear()
         _merged_items.clear()
+        _access_backoff.clear()

@@ -651,9 +651,17 @@ def poll_approval(approval_id: str) -> dict[str, Any] | None:
         return None
 
 
-def post_events(events: list[dict[str, Any]]) -> None:
+def post_events(events: list[dict[str, Any]]) -> bool:
+    """POST one batch of audit events. Never raises.
+
+    Returns ``True`` when the control plane accepted the batch (2xx),
+    ``False`` otherwise. Callers use the return value to decide whether
+    to retry: an audit row that silently disappears is a compliance
+    hole, so the flush worker keeps failed batches in a bounded retry
+    buffer rather than dropping them on the floor.
+    """
     if not events:
-        return
+        return True
     try:
         r = _retry_on_429(
             "post_events",
@@ -665,11 +673,14 @@ def post_events(events: list[dict[str, Any]]) -> None:
                 r.status_code,
                 len(events),
             )
+            return False
+        return True
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning(
             "egisai event flush errored: %s",
             exc.__class__.__name__,
         )
+        return False
 
 
 # ── SDK health telemetry ──────────────────────────────────────────

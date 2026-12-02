@@ -101,6 +101,48 @@ def _drain(max_items: int) -> list[dict[str, Any]]:
     return out
 
 
+def _requeue(batch: list[dict[str, Any]]) -> None:
+    """Put a failed batch back so a later cycle can retry it.
+
+    Without this, ``_drain`` removes events from the queue and
+    ``post_events`` reports the failure — but nobody puts the events
+    back, so one 500 or timeout silently deletes up to
+    ``flush_batch_size`` audit rows. That is the worst data loss for a
+    compliance product: the customer believes the call was governed
+    and recorded, and nothing on the dashboard says otherwise.
+
+    Order is preserved: the failed batch is the oldest data we hold,
+    so it must be retried before anything queued after it. We drain the
+    queue and rebuild it as ``batch + remainder``. This runs only on
+    the flush worker thread — the sole consumer — so the drain cannot
+    race with another reader. Producers may enqueue concurrently; that
+    only appends to the tail and is preserved by the rebuild.
+
+    Bounded: if the rebuilt queue would exceed ``_QUEUE_MAX`` the
+    OLDEST events are dropped and counted, so a long outage can never
+    grow memory without limit (the documented lossy-on-overflow
+    contract).
+    """
+    global _dropped_total
+    rest: list[dict[str, Any]] = []
+    while True:
+        try:
+            rest.append(_q.get_nowait())
+        except queue.Empty:
+            break
+    combined = batch + rest
+    overflow = max(0, len(combined) - _QUEUE_MAX)
+    kept = combined[overflow:]
+    for ev in kept:
+        try:
+            _q.put_nowait(ev)
+        except queue.Full:
+            overflow += 1
+    if overflow:
+        with _dropped_lock:
+            _dropped_total += overflow
+
+
 def _flush_loop() -> None:
     cfg = get_config()
     interval = cfg.flush_interval_seconds
@@ -112,9 +154,15 @@ def _flush_loop() -> None:
             continue
         batch = [first] + _drain(max_items=batch_size - 1)
         try:
-            post_events(batch)
-        except Exception:  # noqa: BLE001
+            ok = post_events(batch)
+        except Exception:  # noqa: BLE001 — belt and braces; never lose a batch
             LOGGER.warning("egisai flush worker error", exc_info=True)
+            ok = False
+        if not ok:
+            _requeue(batch)
+            # Back off so an outage doesn't spin the worker (and the
+            # customer's CPU) at full speed retrying a dead endpoint.
+            _stop_event.wait(interval)
 
 
 def start_worker() -> None:
