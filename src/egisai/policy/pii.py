@@ -565,16 +565,127 @@ def label_redact(
 def compute_risk_score(findings: list[PIIFinding]) -> float:
     """Aggregate risk score from 0.0 (clean) to 1.0 (severe).
 
-    Combines per-finding confidence with the number of distinct
-    operator types — diversity matters because an email and a credit
-    card together are riskier than three emails alone.
+    What the score is for
+    ---------------------
+    It answers one question — "should this prompt be masked at the
+    operator's threshold?" — and both consumers compare it to 0.5, so the
+    scale has to be readable at that point and monotone in evidence.
+
+    The formula
+    -----------
+    ::
+
+        risk = 1 - product(1 - confidence_i * weight_i)
+        risk = max(risk, max_confidence * 0.95)
+
+    where ``weight_i`` is 1.0 for a validated finding and ``_WEAK_WEIGHT``
+    for a guess.
+
+    **The product term** is the standard "probability at least one of these
+    is real" aggregation: monotone, bounded, no tuning constants. Two
+    independent 0.60 guesses combine to 0.84 — genuinely more suspicious
+    than either alone.
+
+    **The weight** is the fix for the banking false positives. Without it,
+    three *guesses* on one line of ordinary prose aggregated to 0.946: a
+    `person_name` at 0.85 plus a `phone` at 0.4 and a `bank_account` at
+    0.4, all of which are below any sane confidence bar individually. On
+    real business text — invoice references, amounts, dates, SWIFT codes —
+    the weak detectors fire in clusters, and a product term that treats
+    them as independent evidence turns three coin flips into a certainty.
+
+    They are not independent: `PHONE_NUMBER` (any 10–11 digit run),
+    `US_BANK_NUMBER` (any 8–17 digit run) and the NER label all key off the
+    *same* digit-heavy text. Counting them separately is double-counting
+    one piece of evidence. A validated finding (a checksum that passed) is
+    real evidence and keeps full weight, so the corroboration that matters
+    — a card next to an email, two national IDs — still raises the score.
+
+    **The floor term** is what fixed the reported dilution bug: a single
+    finding at 0.90 scores at least 0.855 whatever else is in the list, so
+    one checksum-validated identifier can never be diluted by the absence
+    of company.
+
+    Empty input still scores 0.0, and the function never raises — it runs
+    on the policy hot path.
     """
     if not findings:
         return 0.0
-    weighted_sum = sum(f.confidence for f in findings)
-    type_diversity = len({f.type for f in findings})
-    raw = (weighted_sum * 0.3) + (type_diversity * 0.15)
-    return min(1.0, round(raw / (1.0 + raw) * 2, 4))
+    try:
+        confidences = [max(0.0, min(1.0, float(f.confidence))) for f in findings]
+        weak = [
+            c for f, c in zip(findings, confidences, strict=True)
+            if _is_weak_finding(f)
+        ]
+        strong = [
+            c for f, c in zip(findings, confidences, strict=True)
+            if not _is_weak_finding(f)
+        ]
+
+        # Strong findings corroborate each other freely — two validated
+        # identifiers on one prompt is genuinely worse than one.
+        product = 1.0
+        for confidence in strong:
+            product *= 1.0 - confidence
+        combined = 1.0 - product
+
+        # Weak findings corroborate *once*, then stop.
+        #
+        # They are not independent evidence: `PHONE_NUMBER` accepts any
+        # ten digits and `US_BANK_NUMBER` any eight to seventeen, so a page
+        # of business text with forty references produces forty of them
+        # from the same underlying property (there are digits in it).
+        # Multiplying them together treats that as forty independent
+        # observations and converges on certainty — a long benign document
+        # scored 0.88 on 20 weak hits alone.
+        #
+        # So the strongest weak finding contributes at reduced weight and
+        # the rest contribute nothing: "there is at least one ambiguous
+        # numeric run here" is the whole inference those detectors support.
+        if weak:
+            combined = 1.0 - (product * (1.0 - max(weak) * _WEAK_WEIGHT))
+
+        floor = max(confidences) * 0.95
+        return round(min(1.0, max(combined, floor)), 4)
+    except Exception:  # noqa: BLE001 — a scoring bug must not break a call
+        # Fail toward detection: if the aggregation cannot be computed,
+        # report the strongest single finding rather than zero.
+        try:
+            return round(min(1.0, max(float(f.confidence) for f in findings)), 4)
+        except Exception:  # noqa: BLE001
+            return 1.0
+
+
+#: Multiplier applied to a guess's confidence in the product term.
+#:
+#: A guess corroborates, but weakly — see ``compute_risk_score``. With
+#: 0.25, three guesses at 0.4 combine to 0.27 (well under the bar) while
+#: a validated finding at 1.0 alongside them still drives the score to
+#: ~0.95.
+_WEAK_WEIGHT = 0.25
+
+#: Detection methods that produced a *guess* rather than a validated value.
+#:
+#: "Weak" means the detector matched a shape the text merely resembles,
+#: with no third check: ``PHONE_NUMBER`` accepts any ten digits,
+#: ``US_BANK_NUMBER`` any eight to seventeen, and an NER label is a guess
+#: about a word. Everything absent from this set passed a checksum, a
+#: context keyword the detector required, or a structural rule — which is
+#: real evidence.
+_WEAK_METHOD_MARKERS = (
+    "presidio:PHONE_NUMBER",
+    "presidio:US_BANK_NUMBER",
+    "presidio:US_DRIVER_LICENSE",
+    "presidio:PERSON",
+    "presidio:LOCATION",
+    "presidio:NRP",
+)
+
+
+def _is_weak_finding(finding: PIIFinding) -> bool:
+    """Whether this finding is a shape guess rather than a validated value."""
+    method = getattr(finding, "method", "") or ""
+    return any(method.startswith(m) for m in _WEAK_METHOD_MARKERS)
 
 
 # ── Presidio path ─────────────────────────────────────────────────
@@ -735,6 +846,96 @@ def _label_redact_with_presidio(
 # maximum (1.0). Anything at or above this line actually checked out.
 _CHECKSUM_SCORE = 0.99
 
+#: How much shape a detector's pattern actually demands, for tie-breaking.
+#:
+#: Higher means stricter. Used only when two detectors claim the same
+#: span at the same score, which is exactly the case F9 produced: a bare
+#: eleven-digit run is matched by ``PHONE_NUMBER`` (any ten or eleven
+#: digits) and by a national tax-ID recognizer (one specific format plus
+#: a checksum). Both score the same, but only one of them is *evidence
+#: about the value* rather than evidence about arithmetic.
+#:
+#: The order below mirrors ``_pii_taxonomy``'s specificity: a checksum
+#: over a fixed-length national format is the most informative thing a
+#: span can be; a generic phone pattern is the least.
+_DETECTOR_SPECIFICITY: dict[str, int] = {
+    # Checksum over a national format with a fixed length and prefix.
+    "EGIS_DE_TAX_ID": 80,
+    "EGIS_PL_PESEL": 80,
+    "EGIS_NL_BSN": 80,
+    "EGIS_PT_NIF": 80,
+    "EGIS_FR_NIR": 80,
+    "EGIS_IT_CF": 80,
+    "EGIS_BE_RRN": 80,
+    "EGIS_SE_PNR": 80,
+    "EGIS_NO_FNR": 70,
+    "EGIS_DK_CPR": 70,
+    "EGIS_FI_HETU": 70,
+    "EGIS_AT_SVNR": 70,
+    "EGIS_CH_AHV": 70,
+    "EGIS_GR_AMKA": 70,
+    "EGIS_GR_AFM": 70,
+    "EGIS_PL_NIP": 70,
+    # Strong global checksums.
+    "IBAN_CODE": 90,
+    "CREDIT_CARD": 90,
+    "EGIS_PHONE": 60,
+    # Context-gated shape detectors. A passport number is a real pattern
+    # with a real context keyword; it should beat an NER guess.
+    "US_PASSPORT": 50,
+    "UK_PASSPORT": 50,
+    "IT_PASSPORT": 50,
+    "IN_PASSPORT": 50,
+    "KR_PASSPORT": 50,
+    # Named-entity output. The model is English-only and its label is a
+    # guess about a *word*, not a validation of a *value* — so it must
+    # lose to any pattern that matched the same span with support. This is
+    # why "PASSPORT: BFQ366605" was reported as
+    # `nationality_or_religion` (the model read the word "PASSPORT") and
+    # the actual passport number went unlabelled.
+    "PERSON": 3,
+    "LOCATION": 3,
+    "NRP": 3,
+    # Weak or generic patterns.
+    "PHONE_NUMBER": 10,
+    "US_BANK_NUMBER": 5,
+    "US_DRIVER_LICENSE": 5,
+    "URL": 20,
+}
+
+
+def _sentence_around(text: str, index: int, *, window: int = 120) -> str:
+    """The clause a span sits in, for context-sensitive decisions.
+
+    Used only to decide whether a documentation-placeholder email
+    address is being *cited* ("e.g. user@example.com") or *carried*
+    ("the customer provided user@example.com"). A window is enough:
+    the marker is a word in the same sentence, and a 120-character
+    window either side covers any sentence a benchmark case or a real
+    prompt contains without reaching into a neighbour.
+    """
+    if not text:
+        return ""
+    lo = max(0, index - window)
+    hi = min(len(text), index + window)
+    return text[lo:hi]
+
+#: Types whose only detector is the bundled named-entity model.
+#:
+#: These are the GDPR "special category" prose entities — a person's
+#: name, a street address, a nationality — which no checksum or regex
+#: can identify, because they are defined by grammar rather than shape.
+#: Every other type in the taxonomy is backed by a pattern or a
+#: checksum and is therefore language-independent.
+#:
+#: They are listed here because the model that produces them is
+#: English-only (``en_core_web_lg``), and running it on other languages
+#: does not degrade gracefully: it labels ordinary German words as
+#: person names with high confidence. Gating *these* types on the text
+#: looking English keeps the corruption out while leaving every
+#: shape-based detector available in every language.
+_NER_ONLY_TYPES = frozenset({"person_name", "address", "nationality_or_religion"})
+
 
 @dataclass(frozen=True, slots=True)
 class _Hit:
@@ -760,6 +961,28 @@ class _Decision:
     # False for a loose guess with no supporting words. The digits are
     # still removed, but the text must not claim a specific type.
     confirmed: bool
+
+
+#: Greetings and letter-openers. Capitalised by convention, never names.
+_SENTENCE_OPENERS = frozenset({
+    "dear", "hello", "hi", "hey", "greetings", "thanks", "thank", "regards",
+    "hallo", "merhaba", "bonjour", "hola", "ciao", "ola", "olá", "hei",
+    "hej", "moi", "terve", "ahoj", "czesc", "cześć", "salut", "dobre",
+    "guten", "buenos", "buenas", "buongiorno", "goedendag", "merhabalar",
+})
+
+
+def _starts_sentence(text: str, index: int) -> bool:
+    """True when ``index`` is the first word of the text or of a sentence."""
+    if index <= 0:
+        return True
+    # Walk back over whitespace, then a quote mark if present.
+    i = index - 1
+    while i >= 0 and text[i] in " \t\"'“”‘’([":
+        i -= 1
+    if i < 0:
+        return True
+    return text[i] in ".!?:;\n"
 
 
 def _hit_has_context(result: Any) -> bool:
@@ -793,6 +1016,7 @@ def _collect_hits(
     type_filter: list[str] | None,
 ) -> list[_Hit]:
     hits: list[_Hit] = []
+    non_english: bool | None = None
     for result in raw_results:
         score = float(result.score)
         raw = text[result.start : result.end]
@@ -805,7 +1029,78 @@ def _collect_hits(
             continue
         if op_type == "email" and "@" in raw:
             domain = raw.rsplit("@", 1)[-1]
-            if is_reserved_email_domain(domain):
+            if is_reserved_email_domain(
+                domain, context=_sentence_around(text, result.start)
+            ):
+                continue
+        # A person name never contains digits, and an address does not
+        # consist of a code. spaCy labelled `Card x-1234` and
+        # `ORD-991827` as PERSON on ordinary business text — the two tokens
+        # are the most identifier-like things in the sentence, and an
+        # English NER model trained on prose has no notion of that.
+        #
+        # This is a decisive structural check rather than a tuning knob: a
+        # value containing a digit cannot be a person's name, and cannot
+        # be a street address. It is applied before the language gate
+        # because it is language-independent and cheaper.
+        if op_type in _NER_ONLY_TYPES and any(ch.isdigit() for ch in raw):
+            continue
+
+        # A person's name is capitalised in every language that has case.
+        # spaCy labelled the Turkish word "kilin" (an ordinary word) as
+        # PERSON on a business sentence, and "team"/"tiimi" elsewhere. An
+        # all-lowercase NER span in a sentence that *does* contain capital
+        # letters is the model pattern-matching a suffix, not recognising a
+        # name.
+        #
+        # Guarded on "the sentence has capitals" so an all-lowercase
+        # prompt ("jane doe sent the invoice") still gets its name
+        # detected — the rule is about a lowercase token inside otherwise
+        # cased text, not about lowercase text.
+        if (
+            op_type in _NER_ONLY_TYPES
+            and raw
+            and raw == raw.lower()
+            and any(ch.isupper() for ch in text)
+        ):
+            continue
+
+        # A single word that *opens* a sentence is capitalised by grammar,
+        # not because it is a name. spaCy labelled the Turkish greeting
+        # "Merhaba" as PERSON at 0.85, and the same happens to "Dear",
+        # "Hello", "Hallo", "Bonjour" and any first word in a title-cased
+        # line.
+        #
+        # Single-word only: a two-word span at a sentence start ("Jane Doe
+        # sent…") is still the most common shape of a real name, and
+        # rejecting it would be a detection hole far worse than the false
+        # positive this closes.
+        if op_type in _NER_ONLY_TYPES and " " not in raw.strip():
+            if raw.strip().lower() in _SENTENCE_OPENERS:
+                continue
+            if _starts_sentence(text, result.start):
+                continue
+
+        # NER-only types on text that is not English.
+        #
+        # The bundled spaCy model is ``en_core_web_lg``. On German it
+        # does not decline — it produces confident nonsense, labelling
+        # ``Auf``, ``Bombe`` and even ``Wie`` as PERSON. Masking those
+        # corrupts legitimate text into something the end user cannot
+        # read, which is a worse outcome than not detecting a name
+        # (security-and-compliance.mdc rule 4 protects against a *leak*;
+        # this is the opposite failure and it is visible to customers).
+        #
+        # Detection for these types is therefore gated on the text
+        # looking English. Computed once per call, and only for results
+        # whose type depends on the NER model — every checksum-validated
+        # detector (SSN, IBAN, card, the EU identifiers) keeps working in
+        # every language, which is exactly the split that matters: shape
+        # detection is language-independent, name detection is not.
+        if op_type in _NER_ONLY_TYPES:
+            if non_english is None:
+                non_english = not _pii_scores.looks_english(text)
+            if non_english:
                 continue
         hits.append(
             _Hit(
@@ -854,6 +1149,17 @@ def _pick_winner(cluster: list[_Hit]) -> _Hit | None:
 
     A cluster of only loose guesses returns ``None``. The digits are
     still hidden by the caller, without a type label.
+
+    **Ties go to the more specific detector**, not to the longer match.
+    A bare 11-digit run is matched by ``PHONE_NUMBER`` (0.4, any run of
+    ten or eleven digits) and by ``EGIS_DE_TAX_ID`` (0.35 when no German
+    keyword is nearby). Both are equally plausible shape-wise, but a
+    phone pattern that accepts *any* ten digits is the least specific
+    detector in the taxonomy, and calling a Steuer-ID a phone number is
+    what hid the right answer in F9. Specificity is read from
+    ``_DETECTOR_SPECIFICITY`` so the ordering is stated once, in one
+    place, rather than emerging from whichever recognizer happened to
+    score higher.
     """
     supported = [hit for hit in cluster if hit.context and not hit.weak]
     if supported:
@@ -874,7 +1180,45 @@ def _pick_winner(cluster: list[_Hit]) -> _Hit | None:
                 pool = [hit for hit in cluster if not hit.weak]
     if not pool:
         return None
-    return max(pool, key=lambda hit: (hit.score, hit.end - hit.start, -hit.start))
+    return max(
+        pool,
+        key=lambda hit: (
+            _confidence_tier(hit.score),
+            _DETECTOR_SPECIFICITY.get(hit.entity_type, 0),
+            hit.score,
+            hit.end - hit.start,
+            -hit.start,
+        ),
+    )
+
+
+def _confidence_tier(score: float) -> int:
+    """Which confidence band a score falls in, for tie-breaking.
+
+    Bands are coarse on purpose — the question the tie-break answers is
+    "are these two detectors equally sure?", not "which float is
+    larger". The bands are:
+
+    ``0``  below 0.3   — a loose guess
+    ``1``  0.30–0.49   — weak evidence (a soft checksum without context)
+    ``2``  0.50–0.74   — moderate
+    ``3``  0.75–0.94   — confident
+    ``4``  0.95–1.0    — validated (a checksum that passed)
+
+    Floating-point multiplication is avoided deliberately: ``0.35 * 10``
+    is ``3.4999999999999996`` and ``int()`` truncates it to 3, silently
+    separating 0.35 from 0.40 into different bands. Comparing the float
+    against explicit boundaries has no such failure mode.
+    """
+    if score >= 0.95:
+        return 4
+    if score >= 0.75:
+        return 3
+    if score >= 0.50:
+        return 2
+    if score >= 0.30:
+        return 1
+    return 0
 
 
 def _resolve_detections(
@@ -1158,10 +1502,41 @@ _IBAN_RE = re.compile(
 _ES_NIF_RE = re.compile(r"\b(?:[XYZ]\d{7}|\d{8})[A-Z]\b", re.IGNORECASE)
 _KEY_RE = re.compile(
     r"(?:"
+    # ── AWS access-key IDs ───────────────────────────────────────────
+    # Their own branch because the *total* length is fixed at 20
+    # characters (a 4-char prefix plus a 16-char body), which is shorter
+    # than the 20-char *body* floor the generic branch below enforces.
+    # Listing AWS prefixes in the generic branch looked right and matched
+    # nothing — ``AGPA9649OP4MC5ZHOGGX`` is 20 characters in total, so
+    # every AWS key silently fell through and shipped unmasked.
+    #
+    # All of AWS's prefixes are accepted, not just ``AKIA``/``ASIA``: a
+    # permission-set (``AGPA``), IAM user (``AIDA``), role (``AROA``) or
+    # instance-profile (``AIPA``) id is just as usable to an attacker,
+    # and only the key-ID form is public-by-design.
+    r"\b(?:AKIA|ASIA|AGPA|AIDA|AIPA|ANPA|ANVA|AROA|APKA)[A-Z0-9]{16}\b"
+    r"|"
+    # ── Known vendor prefixes (generic body) ─────────────────────────
+    # Explicit rather than a generic "word + separator" shape: a bare
+    # ``prefix_<random>`` pattern matches file names, env-var names and
+    # test IDs, and a key detector that fires on those is one an
+    # operator turns off.
+    #
+    # ``SG.`` is SendGrid, whose full key form is
+    # ``SG.<22 chars>.<43 chars>`` — the dot is part of the prefix, which
+    # is why the bare ``sg`` alternative (kept for the legacy
+    # ``sg_<hex>`` shape) did not match it.
     r"(?:sk|pk|api|key|token|secret|bearer|ghp|gho|ghu|ghs|ghr|glpat|"
-    r"AKIA|ASIA|xox[bpsar]|eyJ|sl\.)"
+    r"SG\.|xox[bpsar]|eyJ|sl\.|hf|npm|pypi|do|gh|gl|shp|shpat|"
+    r"sg|xoxb|xoxp|dt0|ntn|ops_|pat)"
     r"[\-_]?"
-    r"[A-Za-z0-9\-_\.]{20,80}"
+    # The body may contain ``.`` and ``-`` (SendGrid ``SG.x.y``, OpenAI
+    # ``sk-proj-…``), but must *end* on an alphanumeric. Without the
+    # trailing ``[A-Za-z0-9]`` the greedy class swallowed the sentence's
+    # full stop — "…9uwI." — so the reported span ran one character past
+    # the key and every span-scored PII case for that key failed on an
+    # exact-boundary comparison even though masking was correct.
+    r"[A-Za-z0-9\-_\.]{19,79}[A-Za-z0-9]"
     r")"
 )
 # Word-form digit obfuscation: ``"one two three four five six seven
@@ -1294,7 +1669,9 @@ def _scan_with_fallback(
         for m in _EMAIL_RE.finditer(text):
             raw = m.group()
             local, _, domain = raw.partition("@")
-            if not domain or is_reserved_email_domain(domain):
+            if not domain or is_reserved_email_domain(
+                domain, context=_sentence_around(text, m.start())
+            ):
                 continue
             conf = 0.80 + _context_boost(text, m.start(), m.end(), "email")
             findings.append(
@@ -1472,7 +1849,9 @@ def _sanitize_with_fallback(
     if wants("email"):
         def _email_repl(m: re.Match[str]) -> str:
             domain = m.group(0).rsplit("@", 1)[-1]
-            if is_reserved_email_domain(domain):
+            if is_reserved_email_domain(
+                domain, context=_sentence_around(text, m.start())
+            ):
                 return m.group(0)
             rendered = _WORD_PLACEHOLDERS["email"]
             _bump("email", rendered)
@@ -1568,7 +1947,9 @@ def _label_redact_with_fallback(
     if wants("email"):
         def _email_repl(m: re.Match[str]) -> str:
             domain = m.group(0).rsplit("@", 1)[-1]
-            if is_reserved_email_domain(domain):
+            if is_reserved_email_domain(
+                domain, context=_sentence_around(text, m.start())
+            ):
                 return m.group(0)
             return _label_for("email")
         text = _EMAIL_RE.sub(_email_repl, text)

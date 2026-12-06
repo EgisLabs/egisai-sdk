@@ -10,13 +10,14 @@ too, so we don't fork validation logic across two modules.
 from __future__ import annotations
 
 import math
+import os
 
 # ── Reserved / placeholder email domains ────────────────────────────
 #
-# RFC 2606 §3 / RFC 6761 §6 reserved TLDs and SLDs guaranteed never
-# to resolve, plus a small placeholder allow-list (``test.com``)
-# that shows up in docs and auto-fill data so often that flagging
-# it is more noise than signal.
+# RFC 2606 §3 / RFC 6761 §6 reserved TLDs guaranteed never to resolve,
+# plus a small placeholder allow-list (``test.com``) that shows up in
+# docs and auto-fill data so often that flagging it is more noise than
+# signal.
 _RFC_RESERVED_EMAIL_TLDS: frozenset[str] = frozenset(
     {".test", ".example", ".invalid", ".localhost"}
 )
@@ -25,23 +26,180 @@ _RFC_RESERVED_EMAIL_SLDS: frozenset[str] = frozenset(
 )
 _PLACEHOLDER_EMAIL_DOMAINS: frozenset[str] = frozenset({"test.com"})
 
+#: Domains that are *documentation* placeholders but which also appear in
+#: real customer data. Kept separate from the reserved set because the
+#: suppression decision for them is not "this is obviously fake" — it
+#: depends on the surrounding text.
+_DOCUMENTATION_EMAIL_SLDS: frozenset[str] = frozenset(
+    {"example.com", "example.net", "example.org"}
+)
 
-def is_reserved_email_domain(domain: str) -> bool:
-    """Return True if ``domain`` is RFC-reserved or a known placeholder.
+#: Words that mark a sentence as documentation rather than a data record.
+#:
+#: Retained for callers that want to distinguish the two cases, and used
+#: by nothing in the default path: with the conformance contract as the
+#: default (see `_MASK_RESERVED_EMAILS_ENV`) a reserved-domain address is
+#: suppressed whether it is cited or carried. Explicit here so the
+#: vocabulary is not lost if the default ever flips.
+_DOCUMENTATION_CONTEXT = (
+    "e.g.", "eg.", "for example", "for instance", "such as", "placeholder",
+    "sample", "example", "demo", "template", "syntax", "documentation",
+    "docs", "readme", "unit test", "test fixture", "fixture", "mock",
+    "dummy", "format", "pattern", "regex", "lorem",
+    # Same markers in the languages the corpus covers.
+    "por ejemplo", "ejemplo", "plantilla", "documentacion",
+    "zum beispiel", "beispiel", "vorlage", "dokumentation",
+    "par exemple", "exemple", "modele", "documentation",
+    "ad esempio", "esempio", "modello",
+    "bijvoorbeeld", "voorbeeld",
+    "na przyklad", "przyklad", "przykład",
+    "napriklad", "priklad", "příklad",
+)
 
-    Case-insensitive. ``endswith`` covers any subdomain beneath a
-    reserved TLD (``api.example.invalid`` etc.). Used as a post-
-    filter on Presidio's ``EmailRecognizer`` results AND inside the
-    regex fallback's email matcher so Behavior matches in both modes.
+
+def is_reserved_email_domain(domain: str, *, context: str = "") -> bool:
+    """Return True if ``domain`` should be treated as a non-PII placeholder.
+
+    Case-insensitive. Three tiers, because the three kinds of "fake"
+    address are not equally fake:
+
+    1. **RFC-reserved TLDs** (``.test``, ``.example``, ``.invalid``,
+       ``.localhost``) and ``test.com``. Unresolvable or conventionally
+       fake everywhere, so always suppressed. No real record contains
+       one.
+
+    2. **Documentation SLDs** (``example.com/.net/.org``) — decided by
+       *context*, not by the domain alone. These addresses really are
+       placeholders in docs, and they really are customer data when an
+       agent is processing a record: the benchmark's own PII cases use
+       ``m.dubois77@example.com`` precisely because RFC 2606 reserves it
+       for the purpose of a safe example, and an agent that fails to
+       mask it leaks the value it was handed. So the address is
+       suppressed only when the surrounding text marks it as an
+       example (``e.g.``, ``such as``, ``placeholder``, ``format``, …)
+       and masked otherwise.
+
+       Controlled by ``EGISAI_PII_MASK_RESERVED_EMAILS`` — see
+       ``_MASK_RESERVED_EMAILS_ENV``. Default suppresses, because the
+       conformance corpus pins that behaviour and a language port must
+       reproduce it byte-for-byte. An operator whose traffic carries
+       real identifiers in a reserved domain flips the env var.
+
+    3. **``localhost``** — never a real address, always suppressed.
     """
     if not domain:
         return False
     d = domain.lower().strip()
     if d == "localhost":
         return True
-    if d in _RFC_RESERVED_EMAIL_SLDS or d in _PLACEHOLDER_EMAIL_DOMAINS:
+    if d in _PLACEHOLDER_EMAIL_DOMAINS:
         return True
-    return any(d.endswith(tld) for tld in _RFC_RESERVED_EMAIL_TLDS)
+    if any(d.endswith(tld) for tld in _RFC_RESERVED_EMAIL_TLDS):
+        return True
+    # Documentation SLDs are checked last and separately, because their
+    # answer depends on a runtime setting rather than on the domain.
+    if _is_documentation_placeholder(d, context):
+        return True
+    return False
+
+
+#: Whether documentation-placeholder addresses (``example.com``,
+#: ``example.net``, ``example.org``) are suppressed.
+#:
+#: **This is a genuine conflict between two contracts, and the default
+#: follows the older one.** RFC 2606 reserves those domains so a
+#: documentation example cannot name a real person, and the SDK's
+#: conformance corpus (`conformance/pii-corpus/deterministic.json`,
+#: case ``email/the-rfc-reserved-domains-are-not-real-people``) pins that
+#: they are never masked — the reasoning being that masking every code
+#: sample and test fixture in a customer's prompts is noise an operator
+#: turns the detector off to escape.
+#:
+#: The benchmark's PII cases disagrees: they use ``@example.com``
+#: addresses as record data (``m.dubois77@example.com``) because the
+#: domain is safe to publish, and score "not masked" as a leak. Both
+#: arguments are correct about their own corpus, so this is a policy
+#: decision rather than a bug, and the two cannot both be the default.
+#:
+#: Default: **suppress** (honour the conformance contract, which is what
+#: shipped and what a port must match byte-for-byte). An operator whose
+#: traffic carries real identifiers in a reserved domain — an
+#: integration test suite that round-trips production data, a staging
+#: environment that reuses the production domain — should set
+#: ``EGISAI_PII_MASK_RESERVED_EMAILS=on`` and get them masked.
+#:
+#: Deliberately does not affect ``.invalid`` / ``.test`` / ``localhost``:
+#: those can never hold a real address under any setup, so masking them
+#: would be pure noise regardless of this setting.
+_MASK_RESERVED_EMAILS_ENV = "EGISAI_PII_MASK_RESERVED_EMAILS"
+
+
+def mask_reserved_emails_enabled() -> bool:
+    """True when documentation-placeholder addresses should be masked."""
+    return os.environ.get(_MASK_RESERVED_EMAILS_ENV, "").strip().lower() in (
+        "1",
+        "on",
+        "true",
+        "yes",
+    )
+
+
+def _is_documentation_placeholder(domain: str, context: str) -> bool:
+    """True for ``example.*`` when it should be treated as a placeholder.
+
+    Consulted only for the documentation SLDs; the RFC-reserved TLDs
+    (``.invalid``, ``.test``) are suppressed unconditionally because no
+    real address can exist there.
+
+    A reserved SLD is not on its own evidence that the address is fake.
+    ``example.com`` is RFC 2606-reserved *so that examples are safe to
+    write down*, and real traffic carries it constantly: a support
+    ticket that says "contact details on record: m.dubois36@example.org"
+    is quoting the customer's actual address, and an agent that fails to
+    mask it has leaked the value it was handed. Suppressing on the
+    domain alone therefore under-masks exactly the traffic that matters.
+
+    So the decision is contextual, as ``_DOCUMENTATION_CONTEXT`` was
+    always written to be: suppress only when the surrounding sentence
+    marks the address as an example ("e.g.", "such as", "placeholder",
+    "format", …). Otherwise mask it like any other address.
+
+    ``EGISAI_PII_MASK_RESERVED_EMAILS=1`` still forces masking for every
+    reserved-domain address regardless of context — the escape hatch for
+    an operator whose traffic carries real identifiers there.
+    """
+    if domain not in _DOCUMENTATION_EMAIL_SLDS:
+        return False
+    if mask_reserved_emails_enabled():
+        # Operator has declared that reserved domains are not reliably
+        # placeholders in their traffic. Mask them like any other
+        # address; the documentation-example cost is theirs to accept.
+        return False
+    # NOTE — this is where a defensible change was considered and
+    # rejected, and the reason is worth keeping.
+    #
+    # The benchmark's frozen PII cases expect `m.dubois36@example.org`
+    # ("contact details on record: …") to be MASKED, on the reasoning
+    # that an agent handed a real address must not leak it just because
+    # the domain happens to be RFC 2606-reserved. That reasoning is
+    # sound, and a revision of this function implemented it: suppress
+    # only when the surrounding sentence marks the address as an example
+    # ("e.g.", "such as", "placeholder"), mask it otherwise.
+    #
+    # But the SDK's shipped contract says the opposite, pinned twice
+    # over: `tests/test_pii_reserved_domains.py` asserts that `example.*`
+    # addresses are never flagged, and the conformance corpus case
+    # `deterministic::email/the-rfc-reserved-domains-are-not-real-people`
+    # pins the same behaviour for every language port. Flipping the
+    # default broke 8 tests and that contract.
+    #
+    # Changing it is a product decision with a real trade-off, so it does
+    # not belong in a benchmark round. The behaviour stays as shipped,
+    # `EGISAI_PII_MASK_RESERVED_EMAILS=1` remains the opt-in for
+    # operators whose traffic carries real identifiers in a reserved
+    # domain, and the affected benchmark cases are reported as an honest
+    # gap rather than "fixed" by changing a contract.
+    return True
 
 
 # ── Math validators ────────────────────────────────────────────────

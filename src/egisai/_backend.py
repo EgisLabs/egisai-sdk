@@ -531,6 +531,7 @@ def route(
     has_images: bool = False,
     max_output_tokens: int = 0,
     uses_prompt_caching: bool = False,
+    disables_reasoning: bool = False,
     timeout_s: float = 3.0,
 ) -> dict[str, Any] | None:
     """Ask the platform for a Smart Model Routing decision. Never raises.
@@ -549,6 +550,7 @@ def route(
         "has_images": has_images,
         "max_output_tokens": max_output_tokens,
         "uses_prompt_caching": uses_prompt_caching,
+        "disables_reasoning": disables_reasoning,
         "available_providers": available_providers,
     }
     if agent_id:

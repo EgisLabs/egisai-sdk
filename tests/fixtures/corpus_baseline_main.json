@@ -162,7 +162,7 @@
     "got": {
       "matched_policies": [
         {
-          "message": "PII detected (risk=0.55): ssn(***-**-6789)",
+          "message": "PII detected (risk=0.75): ssn(***-**-6789)",
           "name": "pii",
           "reason_code": "pii_detected",
           "sanitize_types": [],
@@ -207,7 +207,7 @@
     "got": {
       "matched_policies": [
         {
-          "message": "PII detected (risk=0.55): ssn(***-**-6789)",
+          "message": "PII detected (risk=0.75): ssn(***-**-6789)",
           "name": "pii",
           "reason_code": "pii_in_output",
           "sanitize_types": [],

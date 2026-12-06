@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "egisai"
-version = "0.90.0"
+version = "0.91.0"
 description = "Native runtime governance SDK for AI agents — import egisai; egisai.init() and you're protected."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -99,6 +99,21 @@ dependencies = [
   # the Presidio NER analyzer fails to load on first ``init()``.
   # Pinning click directly closes that gap until spaCy adapts.
   "click>=8.0",
+  # SQL parsing for ``deny_db_query``'s unfiltered-mutation axis.
+  # ``DELETE FROM orders`` (a table wipe) and
+  # ``DELETE FROM orders WHERE id = 5`` (an ordinary scoped write) are
+  # the same tokens in a different order; telling them apart needs an
+  # AST, and a keyword regex cannot do it without either missing the
+  # wipe or blocking every scoped write. Pure-Python, no native deps,
+  # ~50 KB.
+  #
+  # Before this was declared, `pip install egisai` did not bring
+  # ``sqlparse`` in at all, so the axis was a permanent no-op on the
+  # supported install path — the "DELETE without WHERE" check only ever
+  # worked in environments that happened to have it. The engine still
+  # has a lexical fallback for builds where the import fails, but the
+  # dependency is what makes the precise path the default.
+  "sqlparse>=0.5.0,<1.0",
   # MiniLM local gate for semantic_guard (allow-only first stage).
   # ~60 MB extra install. The engine default stays ``judge`` until
   # a later release flips to ``cascade``; without these wheels the

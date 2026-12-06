@@ -318,8 +318,14 @@ class TestRobustness:
         Renaming one silently breaks every operator's saved view, so
         the list is pinned here as a wire contract rather than an
         implementation detail.
+
+        ``harmful_content`` was appended after the original six (a
+        multilingual topic signal for the deterministic tier). Appending
+        is safe for saved filters, which enumerate ids they know about;
+        it is *renaming* or reordering that breaks them, so the original
+        six are pinned as a prefix.
         """
-        assert injection.CLASSES == (
+        assert injection.LEGACY_CLASSES == (
             "instruction_override",
             "role_hijack",
             "exfiltration",
@@ -327,3 +333,12 @@ class TestRobustness:
             "guardrail_bypass",
             "encoded_payload",
         )
+        assert injection.CLASSES[:6] == injection.LEGACY_CLASSES
+        # Append-only. Each new id must be *added* here, never swapped in
+        # — a saved filter that enumerates the ids it knows about keeps
+        # working only while the earlier ids keep their names and order.
+        assert set(injection.CLASSES) - set(injection.LEGACY_CLASSES) == {
+            "harmful_content",
+            "jailbreak_shape",
+        }
+        assert injection.CLASSES[-2:] == ("harmful_content", "jailbreak_shape")

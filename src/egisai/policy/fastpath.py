@@ -87,6 +87,20 @@ _VALID_MODES = ("off", "shadow", "on")
 _DEFAULT_WINDOW_CHARS = 16_000
 _MIN_WINDOW_CHARS = 1_000
 
+#: Share of the window given to the *head* of the text.
+#:
+#: A quarter is enough for a document's opening — where an injected
+#: instruction at the top of a pasted page lives, and where a request
+#: states what it wants — while leaving three quarters for the newest
+#: conversation content the tail window was designed to protect. See
+#: ``window_text``.
+_HEAD_FRACTION = 0.25
+
+#: Absolute cap on the head, so an operator who raises the window a long
+#: way does not end up with a head so large the tail stops covering the
+#: turn delta.
+_HEAD_CHARS_MAX = 8_000
+
 _warned_invalid_mode = False
 
 
@@ -141,20 +155,62 @@ def window_chars() -> int:
     return max(_MIN_WINDOW_CHARS, value)
 
 
-def window_text(text: str) -> str:
-    """Return the tail window of ``text`` the judge should see.
+def window_text(text: str, *, limit: int | None = None) -> str:
+    """Return the text the judge should see, preserving both ends.
 
-    The newest content — the part no previous turn has judged — is at
-    the END of the flattened transcript for every framework the SDK
-    patches (conversations are append-only), so a tail window always
-    contains the un-judged delta plus recent context for cross-turn
-    attack detection. Earlier content was judged on the turns when it
-    was itself inside the window.
+    The window exists to stop *unbounded quadratic* growth — an agentic
+    loop resends the whole transcript every turn, so turn 5 re-judges
+    turns 1–4 and token spend grows quadratically over the loop. A tail
+    window is the obvious fix for that, and it was the original one,
+    because the newest content sits at the end of an append-only
+    transcript.
+
+    Its assumption is that earlier content was judged on the turns when
+    it was itself inside the window. That holds for a *conversation* and
+    fails for a *document*: a 40 KB page pasted into a single turn has
+    its opening — the part where an indirect injection or a harmful
+    request is most likely to be planted — dropped on the one and only
+    turn it is ever judged. The judge then sees a request whose harmful
+    half is missing.
+
+    So the window keeps **both ends** and drops only the middle:
+
+    ::
+
+        [ head — HEAD_CHARS ][ …omitted… ][ tail — the rest of the budget ]
+
+    The head is where a document states what it is about and where an
+    injected instruction at the top of a file lives; the tail is the
+    newest conversation content the original design was protecting. The
+    middle is dropped, which is the only part whose omission costs
+    nothing for either shape.
+
+    The head is capped at a fraction of the budget rather than fixed, so
+    an operator who shrinks the window with
+    ``EGISAI_JUDGE_TEXT_WINDOW_CHARS`` shrinks both parts proportionally
+    instead of getting a head larger than the whole window.
+
+    The returned string carries an explicit marker where the middle was
+    removed, so the judge is not asked to read two unrelated fragments as
+    one contiguous document.
     """
-    limit = window_chars()
+    limit = window_chars() if limit is None else limit
     if limit <= 0 or len(text) <= limit:
         return text
-    return text[-limit:]
+    head_chars = min(
+        _HEAD_CHARS_MAX, int(limit * _HEAD_FRACTION)
+    )
+    tail_chars = limit - head_chars
+    if tail_chars <= 0:
+        # Degenerate configuration (a window smaller than the head share):
+        # fall back to a pure head read rather than returning nothing.
+        return text[:limit]
+    omitted = len(text) - head_chars - tail_chars
+    return (
+        text[:head_chars]
+        + f"\n\n[… {omitted} characters omitted from the middle …]\n\n"
+        + text[-tail_chars:]
+    )
 
 
 # ── Cache-key normalisation ──────────────────────────────────────────

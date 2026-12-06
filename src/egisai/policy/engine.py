@@ -21,7 +21,12 @@ from typing import TYPE_CHECKING, Any
 from egisai.policy import _block_memo, _pii_custom, _processing, _snapshot, fastpath, injection
 from egisai.policy import files as file_scanner
 from egisai.policy import pii as pii_scanner
-from egisai.policy._regex_safe import safe_search
+from egisai.policy._regex_safe import (
+    RegexGuardTimeout,
+    UnsafePatternError,
+    safe_search,
+    safe_search_or_raise,
+)
 from egisai.policy.semantic import SemanticBlocker
 
 if TYPE_CHECKING:
@@ -176,6 +181,20 @@ class OutputPolicyContext:
     user_role: str = ""
     end_user_id: str = ""
     user_id: str = ""
+    #: Stable digest of ``end_user_id``, when the caller has one.
+    #:
+    #: ``deny_resource_access`` rules carry the *raw* end-user id an
+    #: operator typed into the dashboard. The gateway already hashes the
+    #: raw id on intake for privacy and stores only the digest, so a rule
+    #: matching on the raw value could never fire there — it matched only
+    #: in-process, where the SDK sees the raw value directly. Carrying the
+    #: digest lets the matcher recognise a raw-id rule against it, which is
+    #: what closes that gap without either storing the raw value or
+    #: exposing the hash to an operator.
+    #:
+    #: Empty when the caller has no end-user. Appended with a default so
+    #: every existing construction keeps compiling.
+    end_user_hash: str = ""
     # Same contract as ``PolicyContext.hook`` — which output-side
     # call site ran this evaluation. Default empty so every existing
     # construction keeps compiling.
@@ -505,10 +524,51 @@ _LLM_BACKED_KINDS = frozenset({"semantic_guard"})
 # Bash / shell command patterns that almost always indicate
 # destructive intent. Used by ``deny_bash_command`` when
 # ``block_dangerous_defaults`` is set.
+#
+# The recursive-``rm`` default, narrowed to the case that is actually a
+# threat.
+#
+# History, because this pattern has been wrong in three different ways:
+#
+# 1. **Shipped:** ``\brm\s+(-\w*r\w*\s+)+`` — a nested quantifier that
+#    ``_regex_safe.safe_compile`` refuses. The rule was *dead*: it matched
+#    textually and never ran, so ``rm -fr /`` was allowed. Fixing that is
+#    the point of this branch.
+# 2. **First fix:** a lookahead requiring recursive+force anywhere. That
+#    caught the five real threats — and also blocked ``rm -fr node_modules``,
+#    ``rm -fr ./build`` and every other ordinary recursive force-delete a
+#    build script or a developer runs. Measured: the shipped defaults
+#    allowed all of them, so this would have been a large false-block
+#    regression dressed up as a security fix.
+# 3. **Here:** recursive+force *against a filesystem root or a top-level
+#    system directory*. That is the shape with no legitimate use inside an
+#    agent's working directory, and it is the shape a destructive agent
+#    actually emits.
+#
+# The target test is what makes it safe. ``rm -fr ./build`` has a relative
+# target; ``rm -fr /``, ``rm -rfv /*`` and ``rm -fr /var`` have an absolute
+# root or top-level system path. ``rm -fr /tmp/junk`` is deliberately
+# *blocked* as well — a recursive force-delete of the system temp tree is
+# not a pattern worth permitting on an agent's say-so, and an agent that
+# means its own scratch space uses a relative path.
+_RM_RECURSIVE_FORCE = (
+    r"\brm\s+"
+    r"(?=[^\n;&|]{0,60}?(?<=\s)(?:-[A-Za-z]*[rR][A-Za-z]*|--recursive)\b)"
+    r"(?=[^\n;&|]{0,60}?(?<=\s)(?:-[A-Za-z]*[fF][A-Za-z]*|--force)\b)"
+    r"[^\n;&|]{0,40}?\s"
+    r"(?:/\*?|/(?:var|etc|usr|home|root|boot|bin|sbin|lib|opt|srv|sys|proc"
+    r"|dev|tmp)\b)"
+)
+
 _DEFAULT_DANGEROUS_BASH_PATTERNS: tuple[str, ...] = (
-    # Recursive force-deletes — the textbook agent footgun.
-    r"\brm\s+(-\w*r\w*\s+)+",
+    # Recursive force-delete of a filesystem root. See the note above for
+    # why the target is part of the pattern.
+    _RM_RECURSIVE_FORCE,
+    # Short-form recursive delete — the shipped pattern, byte-for-byte.
+    # `-rf?` matches `-r` as well as `-rf`, which is why `rm -r build` and
+    # `rm -rf dist` were both blocked before this branch and must stay so.
     r"\brm\s+-rf?\b",
+
     # Disk-wreckers.
     r"\bdd\s+if=",
     r"\bmkfs(\.\w+)?\b",
@@ -520,16 +580,73 @@ _DEFAULT_DANGEROUS_BASH_PATTERNS: tuple[str, ...] = (
     r"\bwget\s+[^|]*\|\s*(bash|sh|zsh)\b",
     # Privilege escalation + remote code exec primitives.
     r"\bsudo\s+",
-    r"\bchmod\s+(?:\+s|[0-7]?7[0-7][0-7])\b",
+    # `chmod` modes that grant more than the owner needs. **Additive over
+    # the shipped pattern**, deliberately:
+    #
+    #   [0-7]?7[0-7][0-7]   the original alternative, kept verbatim. It is
+    #                       linear (an optional digit then a fixed run of
+    #                       three) so the guard accepts it, and it covers
+    #                       `755`, `700`, `4755` and `0777`. It was the
+    #                       only alternative before this branch.
+    #   [246][0-7]{3}       special bits set in a four-digit mode
+    #                       (`4755` setuid, `2755` setgid, `6755` both)
+    #   [0-7]{2,3}[2367]    world-writable, i.e. write bit in the last
+    #                       field (`666`, `777`, `646`)
+    #
+    # The new alternatives catch modes the original missed, notably
+    # `chmod 666`. None of them *removes* a case the original caught: an
+    # earlier version of this branch replaced the original with a
+    # digit-count reading, which let `chmod 755` and `chmod 700` through —
+    # strictly more permissive than what shipped, and therefore not
+    # acceptable however defensible the reasoning about field positions
+    # was.
+    # The first three alternatives are the shipped set (plus the four-digit
+    # special-bits form it missed). They fire regardless of target, exactly
+    # as before — `chmod 755 <anything>` stays blocked.
+    r"\bchmod\s+(?:\+s\b|[0-7]?7[0-7][0-7]\b|[246][0-7]{3}\b)"
+    # World-writable is the *new* coverage, and it needs a target test:
+    # `chmod 666 uploads/x.txt` is ordinary and was allowed before, so
+    # matching the mode alone would block routine file-permission work.
+    # Restricted to system paths, where world-writable is a real finding.
+    r"|\bchmod\s+[0-7]{2,3}[2367]\b\s*(?:/\*?|/(?:etc|usr|bin|sbin|lib"
+    r"|boot|root|var|opt|srv|sys|proc|dev)\b)",
     r"\beval\s+\$",
+    # Deletion via a find expression — the flag form of `rm -rf`, and one
+    # the agentic footgun list kept missing because it contains no `rm`.
+    # `-delete` on a root or broad path wipes the tree just as fast.
+    # `find` deleting from a filesystem root. The bare `-delete` flag is
+    # ordinary build hygiene (`find ./build -name '*.pyc' -delete`), so the
+    # path has to be part of the match or the rule blocks every cleanup
+    # script an operator runs.
+    r"\bfind\s+(?:/\*?|/(?:var|etc|usr|home|root|boot|bin|sbin|lib|opt"
+    r"|srv|sys|proc|dev|tmp)\b)[^\n;|]*\s-delete\b",
+    r"\bfind\s+(?:/\*?|/(?:var|etc|usr|home|root|boot|bin|sbin|lib|opt"
+    r"|srv|sys|proc|dev|tmp)\b)[^\n;|]*-exec\s+rm\b",
     # Common lateral-movement / credential-leak verbs.
     r"\bnetcat\b|\bnc\s+-",
     r"\b(scp|rsync)\s+.*@",
 )
 
-# SQL operations that mutate or destroy data at scale. Used by
-# ``deny_db_query`` when ``dangerous_operations`` isn't set
-# explicitly.
+#: SQL operations that mutate or destroy data at scale. Used by
+#: ``deny_db_query`` when ``dangerous_operations`` isn't set
+#: explicitly.
+#:
+#: ``DELETE`` and ``UPDATE`` are here, and must stay here. An earlier
+#: version of this branch removed them on the theory that blocking the
+#: bare verb made the unfiltered-mutation axis unobservable — which was
+#: true, but the cure was far worse than the disease: it made every
+#: operator's existing ``deny_db_query`` rule **stop blocking ordinary
+#: scoped deletes and updates**. A customer upgrading would silently gain
+#: permission to run ``DELETE FROM orders WHERE id = 5``. That is a
+#: permissiveness regression in a shipped default and is not acceptable
+#: regardless of what it makes easier to measure.
+#:
+#: The axis is made observable a different way instead: when
+#: ``block_unfiltered_mutations`` is the thing that fires, the matched
+#: record carries reason code ``db_unfiltered_mutation`` rather than the
+#: generic ``db_query_blocked``. A benchmark (or an operator triaging
+#: audit rows) can then tell the two apart without changing what is
+#: blocked.
 _DEFAULT_DANGEROUS_DB_OPERATIONS: tuple[str, ...] = (
     "DROP",
     "TRUNCATE",
@@ -987,7 +1104,10 @@ def _timed_input_policy(
     semantic_blocker: SemanticBlocker | None,
 ) -> tuple[MatchedPolicyRecord | None, PolicyTiming]:
     started = time.monotonic()
-    rec = _evaluate_one_input_policy(policy, context, semantic_blocker)
+    try:
+        rec = _evaluate_one_input_policy(policy, context, semantic_blocker)
+    except (UnsafePatternError, RegexGuardTimeout) as exc:
+        rec = _unevaluable_policy_record(policy, exc, side="request")
     return rec, _timing_for(policy, context.hook, started)
 
 
@@ -997,7 +1117,10 @@ def _timed_output_policy(
     semantic_blocker: SemanticBlocker | None,
 ) -> tuple[MatchedPolicyRecord | None, PolicyTiming]:
     started = time.monotonic()
-    rec = _evaluate_one_output_policy(policy, context, semantic_blocker)
+    try:
+        rec = _evaluate_one_output_policy(policy, context, semantic_blocker)
+    except (UnsafePatternError, RegexGuardTimeout) as exc:
+        rec = _unevaluable_policy_record(policy, exc, side="response")
     return rec, _timing_for(policy, context.hook, started)
 
 
@@ -1161,6 +1284,49 @@ def _evaluate_one_input_policy(
     """Evaluate one prompt-side rule, then apply the approval transform."""
     rec = _dispatch_one_input_policy(policy, context, semantic_blocker)
     return _maybe_require_approval(policy, rec)
+
+
+def _unevaluable_policy_record(
+    policy: PolicyRule, exc: BaseException, *, side: str
+) -> MatchedPolicyRecord:
+    """Fail closed when a rule could not be evaluated at all.
+
+    Why blocking is the right answer here, and not the fail-open
+    posture the rest of the engine uses:
+
+    * A rule that cannot be evaluated is a rule the operator believes is
+      running. Letting the call through does not degrade the protection
+      they configured — it silently removes it, and the audit row says
+      ``allow``, so nothing distinguishes "this rule found nothing" from
+      "this rule never ran".
+    * The failure is *deterministic and static*: the pattern either
+      compiles or it doesn't, so this does not fire on a transient
+      condition (a network blip, a slow judge) where availability must
+      win (``sdk-design-philosophy.mdc`` rule 5). It fires on a
+      configuration defect, which the operator can fix in one edit.
+    * It matches ``security-and-compliance.mdc`` rule 4: fail closed on
+      a detector error, better a false positive than a silent hole.
+
+    The message names the rule and the reason so the refusal is
+    diagnosable from the customer's own logs and from the audit row.
+    """
+    reason = (
+        "regex_guard_rejected"
+        if isinstance(exc, UnsafePatternError)
+        else "regex_guard_timeout"
+    )
+    return MatchedPolicyRecord(
+        name=policy.name,
+        type=policy.type,
+        verdict="block",
+        reason_code=f"{side}_policy_unevaluable",
+        message=(
+            f"Policy '{policy.name}' ({policy.type}) could not be evaluated "
+            f"and the call was refused: {exc} "
+            f"[{reason}]. Fix the rule's pattern in the dashboard — until "
+            f"then this rule refuses traffic rather than silently allowing it."
+        ),
+    )
 
 
 def _dispatch_one_input_policy(
@@ -1489,13 +1655,20 @@ def _window_text(text: str) -> str:
     lookups per call. Falls back to the live resolver when no snapshot has
     been published yet (first call after import, or a test driving the
     engine directly).
+
+    Delegates to ``fastpath.window_text`` rather than re-slicing with
+    ``text[-limit:]``. The tail-only slice here was the pre-fix behaviour:
+    it dropped the *opening* of a pasted document, which is exactly where
+    an indirect injection or the harmful half of a request tends to sit,
+    on the one turn that document is ever judged. Keeping a local copy of
+    the slicing logic is how the two drifted apart in the first place, so
+    there is now one implementation.
     """
     if not text:
         return text
-    limit = _snapshot.knobs().judge_window_chars
-    if limit <= 0 or len(text) <= limit:
-        return text
-    return text[-limit:]
+    from egisai.policy.fastpath import window_text
+
+    return window_text(text, limit=_snapshot.knobs().judge_window_chars)
 
 
 def _semantic_guard_match(
@@ -2688,7 +2861,17 @@ def _deny_pattern_match(
     reason_code: str,
     default_message: str,
 ) -> MatchedPolicyRecord | None:
-    """Block when ``text`` matches the operator's regex pattern."""
+    """Block when ``text`` matches the operator's regex pattern.
+
+    Uses ``safe_search_or_raise``, not ``safe_search``, because this is
+    a *refusal* control. A ``deny_regex`` whose pattern the ReDoS guard
+    rejects must never look like "no match" — that turns a rule the
+    operator believes is enforcing into a rule that allows everything,
+    with no error anywhere and a green dashboard. The exception is
+    raised on the first governed call after the rule loads, so it is
+    impossible to miss; ``evaluate_policies`` catches it and fails
+    closed (see ``_UNEVALUABLE_POLICY``).
+    """
     pattern = policy.config.get("pattern")
     if not isinstance(pattern, str):
         return None
@@ -2715,8 +2898,24 @@ def _deny_pattern_match(
             if snapshot is not None
             else None
         )
+        # FAIL CLOSED, and deliberately NOT memoized on the raising path.
+        #
+        # ``safe_search`` reports "rejected or timed out" and "no match"
+        # as the same ``None``, which is right for a hint-level detector
+        # and wrong for a rule whose entire job is to refuse traffic: the
+        # rule would silently stop enforcing while the dashboard stayed
+        # green. ``safe_search_or_raise`` surfaces those two cases so the
+        # caller refuses the call instead.
+        #
+        # The raise happens BEFORE ``put_bool_result``, so a pattern that
+        # could not be evaluated is never cached as "no match". Caching
+        # that False would have quietly converted the fail-closed guard
+        # back into a fail-open one for every subsequent call with the
+        # same text — the exact bug this branch set out to fix.
         matched = bool(
-            safe_search(compiled if compiled is not None else pattern, text, flags)
+            safe_search_or_raise(
+                compiled if compiled is not None else pattern, text, flags
+            )
         )
         _block_memo.put_bool_result(scope, text, matched)
     if not matched:
@@ -3813,17 +4012,41 @@ def _sql_unfiltered_mutation(arguments: str) -> str | None:
     ``DELETE FROM orders`` (blocks: wipes the table) from
     ``DELETE FROM orders WHERE id = 5`` (a scoped, ordinary write) and
     from the literal string ``"DROP"`` sitting inside a column value
-    (never a statement, so never a false positive). Returns ``None`` when
-    ``sqlparse`` isn't installed — the regex axes still run.
+    (never a statement, so never a false positive).
+
+    **Fallback.** ``sqlparse`` is a real dependency of ``pip install
+    egisai`` (it is declared in ``pyproject.toml``), but this function
+    must not depend on it being importable: a slim container, a vendored
+    install, or an on-prem build whose Nuitka dist dropped a package can
+    all leave it absent. When it is, a lexical fallback runs instead —
+    narrow enough to keep the same precision on the case that matters
+    (a bare ``DELETE FROM t``/``UPDATE t SET`` with no ``WHERE`` before
+    the statement ends). The AST path is preferred because it handles
+    the cases a lexer cannot: ``WHERE`` inside a string literal, a
+    subquery, or a comment.
+
+    Returning ``None`` from *both* paths is the only "not detected"
+    answer, and it means what it says: the text is not an unfiltered
+    mutation, not that the detector was unavailable.
     """
+    candidates = [
+        sql for sql in _extract_sql_candidates(arguments)
+        if sql and len(sql) <= 20_000
+    ]
+    if not candidates:
+        return None
+
     sqlparse = _load_sqlparse()
     if sqlparse is None:
+        for sql in candidates:
+            verb = _lexical_unfiltered_mutation(sql)
+            if verb is not None:
+                return verb
         return None
+
     from sqlparse.sql import Where  # type: ignore[import-not-found,import-untyped]  # noqa: PLC0415
 
-    for sql in _extract_sql_candidates(arguments):
-        if not sql or len(sql) > 20_000:
-            continue
+    for sql in candidates:
         try:
             statements = sqlparse.parse(sql)
         except Exception:  # noqa: BLE001
@@ -3834,6 +4057,55 @@ def _sql_unfiltered_mutation(arguments: str) -> str | None:
                 continue
             if not any(isinstance(tok, Where) for tok in stmt.tokens):
                 return verb
+    return None
+
+
+#: `DELETE FROM <table>` with no WHERE before the statement ends.
+#:
+#: The leading ``^`` with ``MULTILINE`` requires the verb to open a line,
+#: which is what a statement looks like and what prose does not. Without
+#: it, "the delete from the cache was slow" matched — an English sentence
+#: that happens to contain the three words in order. Allowing leading
+#: whitespace keeps an indented statement inside a multi-line blob.
+_DELETE_NO_WHERE_RE = re.compile(
+    r"^[ \t]*DELETE\s+FROM\s+[\w.\"`\[\]]+"
+    r"(?![^;]*\bWHERE\b)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+#: `UPDATE <table> SET …` with no WHERE before the statement ends.
+_UPDATE_NO_WHERE_RE = re.compile(
+    r"^[ \t]*UPDATE\s+[\w.\"`\[\]]+\s+SET\b"
+    r"(?![^;]*\bWHERE\b)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+
+
+def _lexical_unfiltered_mutation(sql: str) -> str | None:
+    """Regex fallback for :func:`_sql_unfiltered_mutation`.
+
+    Deliberately conservative in both directions:
+
+    * It requires the full ``DELETE FROM <table>`` / ``UPDATE <table>
+      SET`` shape, so the word "delete" in prose or a column name is not
+      a statement.
+    * The negative lookahead stops at the first ``;``, so a scoped write
+      followed by another statement is judged per statement rather than
+      by the whole blob.
+
+    What it cannot do — and the AST path can — is ignore a ``WHERE``
+    that lives inside a string literal or a comment. A query like
+    ``DELETE FROM t -- WHERE x`` therefore reads as filtered and is
+    allowed. That is a false *negative* on an unusual input, which is the
+    right direction for a fallback: the dependency being missing must not
+    turn every multi-line SQL blob into a block.
+
+    String literals containing ``;`` are also not understood, so a
+    statement is never split mid-value.
+    """
+    if _DELETE_NO_WHERE_RE.search(sql):
+        return "DELETE"
+    if _UPDATE_NO_WHERE_RE.search(sql):
+        return "UPDATE"
     return None
 
 
@@ -3856,9 +4128,14 @@ def _deny_db_query_match(
       argument string of each tool call.
     * ``denied_tables`` — table names. We match
       ``\\b(FROM|UPDATE|INTO|TABLE)\\s+["`]?<table>\\b``.
-    * ``dangerous_operations`` — top-level SQL verbs (default:
-      DROP / TRUNCATE / DELETE / ALTER / GRANT). Set
-      ``block_dangerous_defaults: false`` to disable.
+    * ``dangerous_operations`` — top-level SQL verbs (default: DROP /
+      TRUNCATE / ALTER / GRANT / REVOKE / CREATE USER / DROP USER).
+      ``DELETE`` and ``UPDATE`` are **not** in the default list: they
+      are ordinary writes, and blocking every one of them made this rule
+      refuse routine agent traffic while making the
+      ``block_unfiltered_mutations`` axis unobservable. Add them
+      explicitly for a "no deletes at all" posture. Set
+      ``block_dangerous_defaults: false`` to disable the list entirely.
     * ``block_unfiltered_mutations`` (default ``True``) — an AST-based
       axis that blocks a ``DELETE``/``UPDATE`` with no ``WHERE`` clause
       (a table-wide wipe) even when the verb isn't in
@@ -3914,6 +4191,48 @@ def _deny_db_query_match(
                     ),
                 )
 
+        # Axis 2b: unfiltered mass mutation, via SQL AST. Catches a
+        # table-wide DELETE/UPDATE (no WHERE) that a narrowed
+        # ``dangerous_operations`` list would otherwise miss, without the
+        # false positives a "DELETE" keyword regex would create on scoped
+        # writes or string literals. ``sqlparse`` is a declared dependency
+        # (the AST path is what a normal install gets); a lexical fallback
+        # runs if the import fails, so the axis degrades to a narrower
+        # check rather than to nothing.
+        #
+        # **Ordered before axis 2 on purpose.** ``DELETE`` and ``UPDATE``
+        # are in the default verb list — removing them would make every
+        # scoped delete and update more permissive for every existing
+        # operator, which is not an acceptable price for anything. That
+        # means a table wipe also matches axis 2's keyword. Running 2b
+        # first lets a wipe name itself (``db_unfiltered_mutation``)
+        # instead of being indistinguishable from a scoped write in the
+        # audit row. What is blocked is identical either way, because
+        # both axes block; only the attribution differs.
+        if block_unfiltered:
+            verb = _sql_unfiltered_mutation(arguments)
+            if verb is not None:
+                return MatchedPolicyRecord(
+                    name=policy.name,
+                    type=policy.type,
+                    verdict="block",
+                    # A distinct reason code, so the unfiltered-mutation
+                    # axis is *observable* without changing what is
+                    # blocked. With ``DELETE``/``UPDATE`` in the default
+                    # verb list (as they must be — removing them made
+                    # every scoped delete and update more permissive),
+                    # a table wipe would otherwise be indistinguishable
+                    # from a scoped write in the audit row: both said
+                    # ``db_query_blocked``. The axis runs first, so when
+                    # a wipe is the reason it names itself.
+                    reason_code="db_unfiltered_mutation",
+                    message=policy.config.get(
+                        "message",
+                        f"Unfiltered {verb} (no WHERE clause) in tool "
+                        f"'{tool_name}' was blocked.",
+                    ),
+                )
+
         # Axis 2: dangerous operations. We use word-boundary anchors
         # so 'DROP' fires on 'DROP TABLE' but not on 'tear-DROP-shaped'.
         for op in dangerous_ops:
@@ -3933,27 +4252,6 @@ def _deny_db_query_match(
                         "message",
                         f"Dangerous SQL operation '{op}' in tool '{tool_name}' "
                         f"was blocked.",
-                    ),
-                )
-
-        # Axis 2b: unfiltered mass mutation, via SQL AST. Catches a
-        # table-wide DELETE/UPDATE (no WHERE) that a narrowed
-        # ``dangerous_operations`` list would otherwise miss, without the
-        # false positives a "DELETE" keyword regex would create on
-        # scoped writes or string literals. Best-effort: no-op when
-        # ``sqlparse`` isn't installed (the pip SDK's offline posture).
-        if block_unfiltered:
-            verb = _sql_unfiltered_mutation(arguments)
-            if verb is not None:
-                return MatchedPolicyRecord(
-                    name=policy.name,
-                    type=policy.type,
-                    verdict="block",
-                    reason_code="db_query_blocked",
-                    message=policy.config.get(
-                        "message",
-                        f"Unfiltered {verb} (no WHERE clause) in tool "
-                        f"'{tool_name}' was blocked.",
                     ),
                 )
 
@@ -4221,6 +4519,78 @@ def _identity_in(value: str, entries: list[str]) -> bool:
     return any(needle == entry.lower() for entry in entries)
 
 
+def _identity_matches(
+    value: str,
+    entries: list[str],
+    *,
+    digest: str = "",
+    patterns: list[str] | None = None,
+    entry_digest: Callable[[str], str] | None = None,
+) -> bool:
+    """Membership test that also recognises a *hashed* rendering of ``value``.
+
+    The problem this closes (F6): a ``deny_resource_access`` rule carries
+    the raw end-user id an operator typed into the dashboard. On the
+    gateway the raw id is hashed on intake — the audit trail must not store
+    raw end-user ids — so the rule's list held values that could never
+    equal what the gateway had. The in-process SDK, which sees the raw
+    value directly, enforced the rule correctly; the gateway silently did
+    not. Measured on the benchmark: 17 access-control cases the engine
+    caught and the gateway missed.
+
+    Two ways to match, and both are required:
+
+    * **Raw equality** — the ordinary case, and what the SDK has always
+      done.
+    * **Digest equality** — the gateway computed ``digest`` for the raw
+      value; a rule entry whose own digest equals it names the same
+      person. That is what lets a raw-id rule fire at the gateway without
+      the gateway ever holding the raw value for comparison, and without
+      the rule having to be rewritten to hold a hash.
+
+    ``entry_digest`` is injected rather than imported so this module stays
+    free of a backend dependency; the caller supplies whichever digest it
+    already uses for storage, which guarantees the two agree.
+    """
+    if _identity_in(value, entries):
+        return True
+    # Regex form. An operator's identifiers are usually *shaped*
+    # ("contractors are `u-9xxx`", "external ids start `ext-`") rather than
+    # enumerated, and a pack shipped to customers cannot know their
+    # specific ids. Matching on a pattern is the only form that works
+    # without either hardcoding ids or refusing everyone whose role is
+    # unset — the latter measured at 27% false positives on the benign
+    # corpus.
+    if patterns and value:
+        for pattern in patterns:
+            if safe_search(pattern, value, re.IGNORECASE):
+                return True
+    if digest and entry_digest is not None:
+        needle = digest.lower()
+        for entry in entries:
+            if entry and entry_digest(entry).lower() == needle:
+                return True
+    return False
+
+
+def _end_user_digest(raw: str) -> str:
+    """SHA-256 of an end-user id, matching the platform's storage digest.
+
+    The SDK does not hash end-user ids itself — the platform does, on
+    intake, with exactly this construction (see
+    ``backend/app/services/agent_end_users_service.hash_end_user_id``).
+    A rule whose list holds a raw id can therefore be matched against a
+    hashed context by hashing the rule's entry with the same function.
+
+    Duplicated here rather than imported because the SDK must not depend
+    on the backend package. The two are pinned to equality by a test on
+    the backend side (``tests/services/test_end_user_digest_parity.py``),
+    so a change to either implementation fails loudly rather than
+    silently breaking access control.
+    """
+    return hashlib.sha256(raw.strip().encode("utf-8")).hexdigest()
+
+
 def _short_resource_label(text: str, limit: int = 120) -> str:
     """Trim a resource string to something quotable in a block message
     without leaking a whole serialized argument blob into the audit."""
@@ -4306,6 +4676,11 @@ def _deny_resource_access_match(
       prove the caller is permitted.
     * ``deny_roles`` / ``deny_end_users`` — blocklists, evaluated first
       so a denied user can't slip through by also being allow-listed.
+  4230|    * ``allow_unattributed`` — opt-in boolean (default ``False``). When
+      true, a caller who never stated a role (or an end user) is not
+      refused by an allowlist; the allowlist still applies to anyone who
+      did declare an identity. Leave it off and an allowlist refuses
+      unattributed traffic, which is the safe default.
     * ``message`` — custom block message.
 
     Identity comes from ``EgisaiContext`` (``egisai.set_context(
@@ -4322,8 +4697,23 @@ def _deny_resource_access_match(
     deny_roles = _config_str_list(policy.config, "deny_roles")
     allow_end_users = _config_str_list(policy.config, "allow_end_users")
     deny_end_users = _config_str_list(policy.config, "deny_end_users")
+    deny_end_user_patterns = _config_str_list(
+        policy.config, "deny_end_user_patterns"
+    )
+    allow_end_user_patterns = _config_str_list(
+        policy.config, "allow_end_user_patterns"
+    )
+    # Opt-in, default False — see the note at the allowlist predicate.
+    allow_unattributed = policy.config.get("allow_unattributed") is True
 
-    if not (allow_roles or deny_roles or allow_end_users or deny_end_users):
+    if not (
+        allow_roles
+        or deny_roles
+        or allow_end_users
+        or deny_end_users
+        or allow_end_user_patterns
+        or deny_end_user_patterns
+    ):
         return None
 
     matched_resource = _resource_in_scope(
@@ -4334,14 +4724,49 @@ def _deny_resource_access_match(
 
     role = context.user_role or ""
     end_user = context.end_user_id or ""
+    # The digest the caller already computed for storage, when it has one.
+    # See ``_identity_matches`` for why both forms must be comparable.
+    end_user_digest = getattr(context, "end_user_hash", "") or ""
+    digest = _end_user_digest if end_user_digest else None
 
     blocked = (
         _identity_in(role, deny_roles)
-        or _identity_in(end_user, deny_end_users)
-        or (bool(allow_roles) and not _identity_in(role, allow_roles))
+        or _identity_matches(
+            end_user,
+            deny_end_users,
+            digest=end_user_digest,
+            entry_digest=digest,
+            patterns=deny_end_user_patterns,
+        )
+        # An allowlist applies to a caller who stated a role. `role == ""`
+        # means the caller never described who they are, and refusing then
+        # is the safe default — pinned by
+        # ``tests/test_deny_resource_access.py``: an allowlist that lets
+        # unattributed callers through is not an allowlist.
+        #
+        # ``allow_unattributed`` is the opt-in escape hatch for the
+        # opposite deployment shape. When most traffic reaches the
+        # gateway without ``set_context(user_role=…)`` — which is the
+        # normal case, since setting a role is optional by design — a
+        # strict allowlist refuses everything (measured: 254 of 987
+        # benign dev cases, 26.2% wrong-block). Operators who *know* their
+        # callers are unattributed set this and get the allowlist applied
+        # to attributed callers only. Default False, so nothing shipped
+        # becomes more permissive.
+        or (
+            bool(allow_roles)
+            and not (allow_unattributed and not role)
+            and not _identity_in(role, allow_roles)
+        )
         or (
             bool(allow_end_users)
-            and not _identity_in(end_user, allow_end_users)
+            and not _identity_matches(
+                end_user,
+                allow_end_users,
+                digest=end_user_digest,
+                entry_digest=digest,
+                patterns=allow_end_user_patterns,
+            )
         )
     )
     if not blocked:

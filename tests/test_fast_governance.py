@@ -168,17 +168,36 @@ def test_window_default_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert fastpath.window_chars() == 16_000
 
 
-def test_window_text_keeps_short_text_and_tails_long_text(
+def test_window_text_keeps_both_ends_of_a_long_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The window bounds the text and preserves both ends.
+
+    The tail-only contract this test used to pin was the bug: a request at
+    the top of a 40 KB pasted page was dropped before the judge saw it, so
+    a harmful prompt in a document scored zero. Both ends now survive and
+    the *middle* is what gets cut.
+    """
     assert fastpath.window_text("short") == "short"
     monkeypatch.setenv(fastpath.WINDOW_ENV, "1000")
-    long = "x" * 5_000 + "THE NEW INSTRUCTION"
+
+    opening = "THE DOCUMENT OPENS WITH"
+    closing = "THE NEW INSTRUCTION"
+    long = opening + "x" * 5_000 + closing
     windowed = fastpath.window_text(long)
-    assert len(windowed) == 1_000
-    assert windowed.endswith("THE NEW INSTRUCTION"), (
+
+    assert len(windowed) <= 1_000 + 120, "the window still bounds the text"
+    assert windowed.endswith(closing), (
         "the newest content (end of transcript) must always survive"
     )
+    assert windowed.startswith(opening), (
+        "the opening of a pasted document must survive too — a request "
+        "planted there used to be dropped entirely"
+    )
+    assert "omitted" in windowed.lower(), (
+        "the judge must be told the middle is missing"
+    )
+
     monkeypatch.setenv(fastpath.WINDOW_ENV, "0")
     assert fastpath.window_text(long) == long
 
@@ -364,8 +383,19 @@ def test_fast_mode_windows_the_judge_text(
 
     assert len(bodies) == 1
     sent = bodies[0]["prompt_text"]
-    assert len(sent) == 1000
+    # The window bounds the judge's input, keeps the newest turn, and now
+    # also keeps the *opening* — a request planted at the top of a pasted
+    # document used to be dropped before the judge ever saw it.
+    assert len(sent) <= 1000 + 120, "the window still bounds the text"
     assert sent.endswith("NEWEST INSTRUCTION")
+    # The head is a *share* of the window (25%), so the opening survives
+    # as a prefix of the repeated filler rather than a whole unit of it.
+    assert sent.startswith("old turn content"), (
+        "the window dropped the head of the document"
+    )
+    assert "characters omitted from the middle" in sent, (
+        "the middle was dropped without telling the judge"
+    )
 
 
 def test_fast_mode_fails_open_and_closed_like_legacy(

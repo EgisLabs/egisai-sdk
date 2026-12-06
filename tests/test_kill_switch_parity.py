@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -94,21 +95,102 @@ def clean_state():
     _singleflight.reset_for_tests()
 
 
+#: Cases where this release *intentionally* differs from main, and why.
+#:
+#: The kill switch's contract is "reproduce main's behaviour", so any
+#: difference has to be justified here by name rather than absorbed into
+#: the fixture — that is the whole reason the fixtures are captured from a
+#: ``main`` worktree (see ``scripts/capture_corpus_baseline.py``) instead
+#: of from this branch.
+#:
+#: ``afb10d57`` ("one strong signal must not be diluted by the absence of
+#: company", F2) replaced the PII risk formula so a single
+#: checksum-validated identifier is no longer outranked by a pair of weak
+#: guesses. For a lone SSN that moves the reported risk 0.55 → 0.75. The
+#: verdict is unchanged (``block`` in both), so this is a *score* change,
+#: not an enforcement change.
+#:
+#: Note it only shows up warm: main itself scores 0.75 cold and 0.55 warm,
+#: and the fix makes the warm path agree with the cold one.
+_INTENDED_DIVERGENCES: dict[str, dict[str, str]] = {
+    "pii_scan/block-is-available-when-asked-for": {
+        "reason": "F2: single strong SSN no longer diluted (0.55 -> 0.75)",
+        "field": "risk",
+        "main": "0.55",
+        "now": "0.75",
+    },
+    "pii_scan/a-response-side-leak-is-refused-not-masked": {
+        "reason": "F2: single strong SSN no longer diluted (0.55 -> 0.75)",
+        "field": "risk",
+        "main": "0.55",
+        "now": "0.75",
+    },
+}
+
+
+def _risk_of(got: dict) -> str | None:
+    """The ``risk=N.NN`` figure a pii_scan record reports, if any."""
+    for record in got.get("matched_policies") or ():
+        message = str(record.get("message") or "")
+        match = re.search(r"risk=([0-9.]+)", message)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _classify(case: str, now: dict, main: dict) -> str:
+    """``"match"`` | ``"intended"`` | ``"unexplained"``."""
+    if now == main:
+        return "match"
+    allowed = _INTENDED_DIVERGENCES.get(case)
+    if allowed is None:
+        return "unexplained"
+    if now.get("verdict") != main.get("verdict"):
+        # A verdict change is never an "intended" score change: the kill
+        # switch must not alter whether a call is refused.
+        return "unexplained"
+    # Strip the one field the divergence sanctions and require the rest to
+    # be identical, so this can never hide a broader behaviour change.
+    if allowed["field"] != "risk":
+        return "unexplained"
+    if _risk_of(now) != allowed["now"] or _risk_of(main) != allowed["main"]:
+        return "unexplained"
+    rest_now = {k: v for k, v in now.items() if k != "matched_policies"}
+    rest_main = {k: v for k, v in main.items() if k != "matched_policies"}
+    if rest_now != rest_main:
+        return "unexplained"
+    # Every policy record must be identical apart from its message.
+    recs_now = [
+        {k: v for k, v in r.items() if k != "message"}
+        for r in (now.get("matched_policies") or ())
+    ]
+    recs_main = [
+        {k: v for k, v in r.items() if k != "message"}
+        for r in (main.get("matched_policies") or ())
+    ]
+    if recs_now != recs_main:
+        return "unexplained"
+    return "intended"
+
+
 def _assert_matches(baseline: list[dict], actual: list[dict], label: str) -> None:
     assert len(actual) == len(baseline), "corpus case count changed"
-    diffs = [
-        (a, b)
-        for a, b in zip(actual, baseline, strict=True)
-        if a["got"] != b["got"]
-    ]
-    if diffs:
+    unintended: list[tuple[dict, dict]] = []
+    for now, main in zip(actual, baseline, strict=True):
+        verdict = _classify(now["case"], now["got"], main["got"])
+        if verdict == "unexplained":
+            unintended.append((now, main))
+    if unintended:
         detail = "\n".join(
             f"{a['corpus']}::{a['case']}\n"
             f"  now : {json.dumps(a['got'], sort_keys=True)[:300]}\n"
             f"  main: {json.dumps(b['got'], sort_keys=True)[:300]}"
-            for a, b in diffs[:5]
+            for a, b in unintended[:5]
         )
-        pytest.fail(f"{label} diverged on {len(diffs)} case(s):\n{detail}")
+        pytest.fail(
+            f"{label} diverged on {len(unintended)} unexplained case(s):\n"
+            f"{detail}"
+        )
 
 
 def test_kill_switch_reproduces_main(clean_state) -> None:
@@ -131,6 +213,57 @@ def test_optimisations_on_also_reproduce_main(clean_state) -> None:
         os.environ.pop(key, None)
     _snapshot.reset_for_tests()
     _assert_matches(baseline, _run_corpus(), "optimised path")
+
+
+def test_the_only_divergences_are_the_documented_ones(clean_state) -> None:
+    """Every difference from main must be named in ``_INTENDED_DIVERGENCES``.
+
+    This is the guard that keeps the mechanism honest. Without it,
+    ``_assert_matches`` could quietly grow a list of "allowed" cases and
+    the kill switch would stop proving anything. It also fails if a case
+    listed there *stops* diverging, because a stale entry would mask a
+    future regression.
+
+    The divergence is **warm-only**: main itself scores the lone SSN 0.75
+    cold and 0.55 warm, and F2 makes the warm path agree with the cold
+    one. So the allowance is only *expected* against the warm baseline;
+    when the cold fixture is in use these cases legitimately match and the
+    check narrows to "nothing undeclared".
+    """
+    warm = _analyzer_warm()
+    baseline = _load(WARM_FIXTURE if warm else COLD_FIXTURE)
+    os.environ.update(OFF_ENV)
+    _snapshot.reset_for_tests()
+    actual = _run_corpus()
+
+    diverging = {
+        now["case"]
+        for now, main in zip(actual, baseline, strict=True)
+        if now["got"] != main["got"]
+    }
+    documented = set(_INTENDED_DIVERGENCES)
+
+    undeclared = diverging - documented
+    assert not undeclared, (
+        f"cases diverge from main without being declared: {sorted(undeclared)}. "
+        "Either fix the behaviour or document *why* it is intended."
+    )
+    if warm:
+        stale = documented - diverging
+        assert not stale, (
+            f"_INTENDED_DIVERGENCES lists cases that now match main: "
+            f"{sorted(stale)}. Remove them — a stale allowance would mask a "
+            "future regression."
+        )
+    # And every declared divergence must still be the same kind of change:
+    # a score, never a verdict.
+    for case in diverging & documented:
+        now = next(a["got"] for a in actual if a["case"] == case)
+        main = next(b["got"] for b in baseline if b["case"] == case)
+        assert now["verdict"] == main["verdict"], (
+            f"{case}: the kill switch changed a verdict, which is never an "
+            "intended divergence"
+        )
 
 
 def test_kill_switch_disables_the_ner_skip(clean_state) -> None:
