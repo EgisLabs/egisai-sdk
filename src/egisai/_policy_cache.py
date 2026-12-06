@@ -356,6 +356,16 @@ def replace_rules(
         _pii_custom.notify_rules(rules_snapshot)
     except Exception:  # noqa: BLE001
         pass
+    # And the same contract for everything else the gate used to rebuild
+    # per call: compiled operator regexes, PII entity sets, the judge
+    # question plan, and the env-derived knobs. Pure precomputation — a
+    # failure here leaves the per-call path in place.
+    try:
+        from egisai.policy import _snapshot
+
+        _snapshot.notify_rules(rules_snapshot)
+    except Exception:  # noqa: BLE001
+        pass
     return count
 
 
@@ -424,5 +434,13 @@ def clear() -> None:
         from egisai.policy import limits
 
         limits.notify_rules([])
+    except Exception:  # noqa: BLE001
+        pass
+    # Drop the precomputed snapshot too: a cleared cache must not leave
+    # compiled patterns or a judge plan for rules the gate no longer has.
+    try:
+        from egisai.policy import _snapshot
+
+        _snapshot.clear()
     except Exception:  # noqa: BLE001
         pass

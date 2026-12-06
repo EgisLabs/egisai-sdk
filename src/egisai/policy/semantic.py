@@ -265,6 +265,28 @@ class SemanticBlocker:
             _processing.record_from_payload(None, cache_hit=True)
             return hit
 
+        # Identical questions already in flight (sibling policies in the
+        # parallel fan-out, retried tool calls) share one round-trip. The
+        # key is the verdict-cache key, so only questions that would
+        # receive the same answer are joined; a failure is re-raised for
+        # every waiter, each of which applies its own outage posture.
+        from egisai.policy import _singleflight
+
+        if not _singleflight.enabled():
+            return self._check_uncached(body, key)
+        return _singleflight.run(
+            key, lambda: self._check_uncached(body, key)
+        )
+
+    def _check_uncached(
+        self, body: dict[str, Any], key: str
+    ) -> SemanticMatch | None:
+        """One real judge round-trip plus verdict-cache write.
+
+        Split out so :func:`check` can wrap it in single-flight without
+        duplicating the cache logic. Behaviour is byte-identical to the
+        pre-single-flight body.
+        """
         try:
             response = self._post_with_429_retry(body)
             response.raise_for_status()
@@ -298,20 +320,31 @@ class SemanticBlocker:
             _processing.record_from_payload(None, cache_hit=True)
             return hit
 
-        try:
-            response = await self._apost_with_429_retry(body)
-            response.raise_for_status()
-            data = response.json()
-        except Exception as exc:  # noqa: BLE001
-            from egisai.policy import _processing
+        # Mirror of the sync path: concurrent identical questions share
+        # one round-trip. ``arun`` keeps the async HTTP client (no thread
+        # hand-off) and scopes its registry per event loop, so a future
+        # can never be awaited from a loop that did not create it.
+        from egisai.policy import _singleflight
 
-            _processing.record_from_payload(None)
-            return self._on_outage_response(exc)
+        async def _call() -> SemanticMatch | None:
+            try:
+                response = await self._apost_with_429_retry(body)
+                response.raise_for_status()
+                data = response.json()
+            except Exception as exc:  # noqa: BLE001
+                from egisai.policy import _processing
 
-        match = self._interpret(data, body)
-        self._cache_put(key, match)
-        return match
+                _processing.record_from_payload(None)
+                return self._on_outage_response(exc)
 
+            match = self._interpret(data, body)
+            self._cache_put(key, match)
+            return match
+
+
+        if not _singleflight.enabled():
+            return await _call()
+        return await _singleflight.arun(key, _call)
     def diagnose(
         self, prompt_text: str, config: dict[str, Any]
     ) -> dict[str, Any] | None:

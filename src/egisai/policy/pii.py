@@ -38,6 +38,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import math
+import os
 import re
 import unicodedata
 from collections.abc import Sequence
@@ -318,7 +319,30 @@ def _scan_custom(text: str) -> list[PIIFinding]:
     return findings
 
 
-def scan(text: str) -> list[PIIFinding]:
+def analyzer_warm() -> bool:
+    """True when the heavy Presidio/NER analyzer is loaded.
+
+    Read by the Phase-1 block-reuse path to decide whether decomposition
+    is safe: the NER tier has its own chunk cache and must not be wrapped
+    in a second, differently-shaped one.
+    """
+    return _pii_loader.try_get_analyzer() is not None
+
+
+def has_custom_patterns() -> bool:
+    """True when the operator has at least one custom PII pattern active.
+
+    Custom patterns are operator-authored regexes: unbounded length and
+    newline-capable, so a block decomposition could in principle split a
+    match. Their presence therefore disables block reuse for the call.
+    """
+    try:
+        return bool(_pii_custom.active())
+    except Exception:  # noqa: BLE001 — never break the call path
+        return True
+
+
+def scan(text: str, types: list[str] | None = None) -> list[PIIFinding]:
     """Run every detector and return validated findings.
 
     Hot-path-safe: tries Presidio if warm, falls back to the regex
@@ -327,9 +351,20 @@ def scan(text: str) -> list[PIIFinding]:
     Operator-defined patterns run in addition to the built-ins, never
     instead of them — a custom rule adds a shape the taxonomy doesn't
     cover, it does not narrow what Egis looks for.
+
+    ``types`` (optional, additive) is the same operator-facing type list
+    ``sanitize`` and ``label_redact`` already take. It defaults to
+    ``None`` — every detector, the historical behavior — so any existing
+    caller keeps byte-identical results. The policy engine passes the
+    union of every in-scope ``pii_scan`` rule's types, which lets
+    Presidio skip the recognizers (including the expensive NER pass) that
+    no rule can act on. Findings for a given type are unchanged either
+    way: a detector that is asked for returns exactly the spans it
+    returned before.
     """
     if not text:
         return []
+    type_filter = _resolve_types(types, None)
     engine = _remote_engine
     if engine is not None:
         try:
@@ -347,23 +382,36 @@ def scan(text: str) -> list[PIIFinding]:
             # policy cache (see ``_pii_custom.notify_rules``), never
             # the worker's — so overlay them here. Same union the
             # local path returns, just with the heavy pass offloaded.
-            return remote_built_in + _scan_custom(_normalize_for_pii(text))
+            out = remote_built_in + _scan_custom(_normalize_for_pii(text))
+            if type_filter is not None:
+                wanted = set(type_filter)
+                out = [f for f in out if f.type in wanted]
+            return out
     text = _normalize_for_pii(text)
     analyzer = _pii_loader.try_get_analyzer()
     built_in: list[PIIFinding] = []
     if analyzer is not None:
         try:
-            built_in = _scan_with_presidio(text, analyzer, type_filter=None)
+            built_in = _scan_with_presidio(
+                text,
+                analyzer,
+                type_filter=type_filter,
+                need_ner=_needs_ner(type_filter) or has_custom_patterns(),
+            )
         except Exception as exc:  # noqa: BLE001 — fail closed on PII errors
             LOGGER.warning(
                 "[egisai] Presidio scan raised %s: %s — falling back to regex.",
                 exc.__class__.__name__,
                 exc,
             )
-            built_in = _scan_with_fallback(text, type_filter=None)
+            built_in = _scan_with_fallback(text, type_filter=type_filter)
     else:
-        built_in = _scan_with_fallback(text, type_filter=None)
-    return built_in + _scan_custom(text)
+        built_in = _scan_with_fallback(text, type_filter=type_filter)
+    out = built_in + _scan_custom(text)
+    if type_filter is not None:
+        wanted = set(type_filter)
+        out = [f for f in out if f.type in wanted]
+    return out
 
 
 def sanitize(
@@ -532,6 +580,52 @@ def compute_risk_score(findings: list[PIIFinding]) -> float:
 # ── Presidio path ─────────────────────────────────────────────────
 
 
+#: Operator types whose detection does NOT depend on the spaCy NER pass.
+#: An explicit set of known-safe types (not a list of NER-dependent ones),
+#: so a future taxonomy addition defaults to "needs NER" — the safe
+#: direction.
+_REGEX_ONLY_TYPES: frozenset[str] = frozenset(
+    {
+        "ssn",
+        "credit_card",
+        "iban",
+        "email",
+        "phone",
+        "api_key",
+        "passport",
+        "bank_account",
+        "crypto_wallet",
+        "ip_address",
+        "mac_address",
+        "url",
+    }
+)
+
+
+def _needs_ner(type_filter: list[str] | None) -> bool:
+    """True when any enabled type needs model-backed recognition.
+
+    ``None`` (no filter) always does: the unfiltered set includes
+    ``person_name`` and every other NER type. A filter built only from
+    ``_REGEX_ONLY_TYPES`` — and with no custom operator pattern, which is
+    checked separately — can skip the NER pass without changing anything
+    those recognizers return.
+
+    ``EGISAI_POLICY_SNAPSHOT=0`` forces ``True``, restoring the
+    pre-optimisation pipeline end to end (used by the A/B benchmark and as
+    the rollback lever).
+    """
+    raw = (os.environ.get("EGISAI_POLICY_SNAPSHOT") or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return True
+    if not type_filter:
+        return True
+    for type_id in type_filter:
+        if type_id not in _REGEX_ONLY_TYPES:
+            return True
+    return False
+
+
 def _entities_for_filter(
     type_filter: list[str] | None,
 ) -> list[str] | None:
@@ -551,11 +645,25 @@ def _scan_with_presidio(
     text: str,
     analyzer,  # type: ignore[no-untyped-def]
     type_filter: list[str] | None,
+    *,
+    need_ner: bool = True,
 ) -> list[PIIFinding]:
-    """Run Presidio's analyze() and translate results into ``PIIFinding``."""
+    """Run Presidio's analyze() and translate results into ``PIIFinding``.
+
+    ``need_ner`` says whether any enabled type is model-backed. When it is
+    ``False`` the NLP artifacts are blank-pipeline tokens, which skips
+    spaCy's tok2vec/tagger/lemmatizer/NER pass without touching which
+    recognizers run or how their spans are scored — see
+    ``_pii_analysis_cache._blank_artifacts`` for the equivalence argument.
+
+    The entity set passed to the analyzer is always the full set for the
+    filter (``None`` = everything). Narrowing it would change Presidio's
+    overlap resolution, which is exactly the kind of quiet verdict change
+    this work must not introduce.
+    """
     entities = _entities_for_filter(type_filter)
     results = _pii_analysis_cache.analyze_cached(
-        analyzer, text=text, entities=entities
+        analyzer, text=text, entities=entities, need_ner=need_ner
     )
     findings: list[PIIFinding] = []
     for decision in _resolve_detections(text, results, type_filter):
@@ -586,7 +694,10 @@ def _sanitize_with_presidio(
     """Apply shape-preserving masks driven by Presidio results."""
     entities = _entities_for_filter(type_filter)
     raw_results = _pii_analysis_cache.analyze_cached(
-        analyzer, text=text, entities=entities
+        analyzer,
+        text=text,
+        entities=entities,
+        need_ner=_needs_ner(type_filter) or has_custom_patterns(),
     )
     return _apply_results(
         text,
@@ -605,7 +716,10 @@ def _label_redact_with_presidio(
     """Replace spans with typed labels — shape doesn't matter."""
     entities = _entities_for_filter(type_filter)
     raw_results = _pii_analysis_cache.analyze_cached(
-        analyzer, text=text, entities=entities
+        analyzer,
+        text=text,
+        entities=entities,
+        need_ner=_needs_ner(type_filter) or has_custom_patterns(),
     )
     masked, _ = _apply_results(
         text,

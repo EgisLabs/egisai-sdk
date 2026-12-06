@@ -7,7 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.89.1] — 2026-12-01
+## [0.90.0] — 2026-12-03
+
+### Changed
+
+- Policy evaluation does materially less work per governed call, with
+  identical verdicts, findings and audit records.
+- Operator and default regexes are compiled once per policy sync instead
+  of once per match, and the per-match timeout guard reuses a small
+  daemon worker set instead of spawning a thread each time.
+- `pii_scan` rules that enable only regex/checksum types no longer run the
+  expensive spaCy NER pass. A type set that includes any model-backed type
+  (`person_name`, `date_of_birth`, …) is unchanged.
+- All `pii_scan` rules on one call share a single analyzer pass; each rule
+  still filters findings to its own types, so per-rule results are
+  unchanged.
+- The merged judge question inventory (threshold bins, intent unions,
+  surface buckets) is precomputed at policy sync rather than rebuilt on
+  every evaluation.
+- Identical judge questions already in flight share one round-trip
+  (in-flight dedup only — no verdict is cached beyond the existing TTL).
+- Judge text window, fast-mode and cache knobs are parsed once per env
+  change instead of on every evaluation.
+- Phase-1 scan results are memoized per evaluation, and identical text is
+  never re-scanned twice.
+
+### Added
+
+- `EGISAI_POLICY_SNAPSHOT=0` reverts every optimisation above in one
+  switch (rollback lever and A/B benchmark mode).
+- `EGISAI_INCREMENTAL_PHASE1=0` disables the Phase-1 scan memos.
+- `EGISAI_SINGLEFLIGHT=0` disables judge in-flight dedup.
+- `EGISAI_PHASE1_EARLY_EXIT=1` (default off) stops Phase 1 at the first
+  block. It changes only the recorded `matched_policies` list, not the
+  verdict, so it stays opt-in.
+- `scripts/benchmark_policy_latency.py` — p50/p95 policy latency
+  benchmark, with a `--mode before` that disables every optimisation for
+  comparison. Not run in CI.
 
 ### Fixed
 - **The Run's headline prompt is now the real ask, never a tool-argument

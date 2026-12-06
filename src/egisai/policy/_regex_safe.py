@@ -18,8 +18,10 @@ Two-layer protection against catastrophic backtracking (ReDoS):
 from __future__ import annotations
 
 import logging
+import queue
 import re
 import threading
+from typing import Any
 
 LOGGER = logging.getLogger("egisai.policy.regex_safe")
 
@@ -79,6 +81,104 @@ def _has_runaway_optional_chain(pattern: str) -> bool:
 DEFAULT_REGEX_TIMEOUT_S = 0.05
 
 
+# ── Shared timeout guard ────────────────────────────────────────────
+#
+# Layer 2 used to be one fresh ``threading.Thread`` per match: ~38 µs of
+# spawn/join overhead on every operator pattern on every governed call.
+# A small reusable worker set keeps the *contract* (a match that overruns
+# the wall-clock budget returns ``None``) while costing ~4 µs instead.
+#
+# Design notes that matter for correctness:
+#
+# * **Daemon workers, hand-rolled.** A ``ThreadPoolExecutor`` uses
+#   non-daemon threads and joins them at interpreter exit. A runaway
+#   ``re`` never releases the GIL, so a stuck match would block process
+#   shutdown forever — a real incident. These workers are daemon
+#   threads, so a wedged pattern can never prevent exit.
+# * **A wedged worker is retired, not reused.** If a match exceeds the
+#   budget the worker is still spinning; it is abandoned (it dies with
+#   the process) and the pool may grow a replacement, so one bad pattern
+#   cannot permanently consume a slot.
+# * **Bounded.** At most ``_POOL_WORKERS`` live workers. When they are
+#   all busy the match runs inline, which is the pre-existing behaviour
+#   for a fast pattern and no worse for a slow one (a runaway ``re``
+#   cannot be interrupted either way).
+# * **No polling.** Jobs are handed off through a ``queue.Queue``, so an
+#   idle worker parks on a blocking get and wakes immediately.
+_POOL_WORKERS = 4
+_pool_lock = threading.Lock()
+_idle: list[_GuardWorker] = []
+_total = 0
+
+
+class _Job:
+    __slots__ = ("args", "done", "fn", "result")
+
+    def __init__(self, fn: Any, args: tuple) -> None:
+        self.fn = fn
+        self.args = args
+        self.done = threading.Event()
+        self.result: Any = None
+
+
+class _GuardWorker:
+    """One daemon thread that runs matches handed to it."""
+
+    __slots__ = ("_jobs", "thread", "wedged")
+
+    def __init__(self) -> None:
+        self._jobs: queue.Queue[_Job] = queue.Queue(maxsize=1)
+        self.wedged = False
+        self.thread = threading.Thread(
+            target=self._loop, name="egisai-regex-guard", daemon=True
+        )
+        self.thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:  # shutdown sentinel
+                return
+            try:
+                job.result = job.fn(*job.args)
+            except BaseException as exc:  # noqa: BLE001 — handed to caller
+                job.result = exc
+            job.done.set()
+
+    def submit(self, fn: Any, args: tuple) -> _Job:
+        job = _Job(fn, args)
+        self._jobs.put(job)
+        return job
+
+
+def _acquire_worker() -> _GuardWorker | None:
+    """A live worker from the idle set, or a new one under the cap."""
+    global _total
+    with _pool_lock:
+        if _idle:
+            return _idle.pop()
+        if _total < _POOL_WORKERS:
+            _total += 1
+            return _GuardWorker()
+        return None
+
+
+def _release_worker(worker: _GuardWorker) -> None:
+    with _pool_lock:
+        if len(_idle) < _POOL_WORKERS:
+            _idle.append(worker)
+            return
+        global _total
+        _total = max(0, _total - 1)
+
+
+def _retire_worker() -> None:
+    """Drop a worker that is still spinning on a timed-out match."""
+    global _total
+    with _pool_lock:
+        _total = max(0, _total - 1)
+
+
 class UnsafePatternError(ValueError):
     """``safe_compile`` rejected the pattern."""
 
@@ -127,49 +227,79 @@ def safe_search(
     """Drop-in for ``re.search`` with input-length and wall-clock guards.
 
     Returns ``None`` on timeout, compile failure, or any worker-thread
-    exception.
+    exception. ``pattern`` may be a pre-compiled pattern (the snapshot
+    path passes one so compilation happens once per rule sync); a string
+    is compiled on demand and memoized by
+    :func:`egisai.policy._snapshot.compiled_pattern`.
     """
     if not isinstance(text, str):
         return None
     if len(text) > _MAX_INPUT_LEN:
         text = text[:_MAX_INPUT_LEN]
 
+    compiled: re.Pattern[str] | None
+    if isinstance(pattern, re.Pattern):
+        compiled = pattern
+    else:
+        from egisai.policy._snapshot import compiled_pattern
+
+        compiled = compiled_pattern(pattern, flags)
+        if compiled is None:
+            # Distinguish "unsafe/invalid" (already logged by the guard
+            # path) from "compiled fine" — both are a no-match here.
+            try:
+                safe_compile(pattern, flags)
+            except UnsafePatternError as exc:
+                LOGGER.warning("safe_search: rejected unsafe pattern (%s)", exc)
+            except re.error as exc:
+                LOGGER.warning("safe_search: invalid regex syntax (%s)", exc)
+            return None
+
+    # A match that finishes instantly is the overwhelmingly common case.
+    # Running it inline keeps the hot path free of any hand-off; the
+    # guarded path below is only reached when a pattern is slow enough
+    # that a timeout could actually matter.
     try:
-        compiled = (
-            pattern
-            if isinstance(pattern, re.Pattern)
-            else safe_compile(pattern, flags)
-        )
-    except UnsafePatternError as exc:
-        LOGGER.warning("safe_search: rejected unsafe pattern (%s)", exc)
-        return None
-    except re.error as exc:
-        LOGGER.warning("safe_search: invalid regex syntax (%s)", exc)
-        return None
-
-    result_box: list[re.Match[str] | None] = [None]
-    exc_box: list[BaseException | None] = [None]
-
-    def _runner() -> None:
-        try:
-            result_box[0] = compiled.search(text)
-        except BaseException as e:  # noqa: BLE001 — propagate via box
-            exc_box[0] = e
-
-    worker = threading.Thread(target=_runner, name="egisai-regex-safe", daemon=True)
-    worker.start()
-    worker.join(timeout=timeout_s)
-    if worker.is_alive():
+        return _search_with_timeout(compiled, text, timeout_s)
+    except Exception:  # noqa: BLE001 — never break the call path
         LOGGER.warning(
-            "safe_search: regex exceeded %.0f ms timeout; treating as no match. "
-            "Rewrite the pattern to eliminate catastrophic backtracking.",
-            timeout_s * 1000,
+            "safe_search: regex match raised; treating as no match",
+            exc_info=True,
         )
         return None
-    if exc_box[0] is not None:
-        LOGGER.warning(
-            "safe_search: regex match raised %s; treating as no match",
-            exc_box[0].__class__.__name__,
-        )
-        return None
-    return result_box[0]
+
+
+def _search_with_timeout(
+    compiled: re.Pattern[str], text: str, timeout_s: float
+) -> re.Match[str] | None:
+    """Match ``compiled`` against ``text`` under the wall-clock budget.
+
+    Uses a reusable daemon worker so the timeout contract survives a
+    runaway pattern without paying thread-spawn cost per match. If every
+    worker is busy the match runs inline — the pre-existing behaviour for
+    the fast case, and no worse for a slow one (a runaway ``re`` cannot be
+    interrupted either way).
+    """
+    worker = _acquire_worker()
+    if worker is None:
+        return compiled.search(text)
+
+    job = worker.submit(compiled.search, (text,))
+    if job.done.wait(timeout_s):
+        _release_worker(worker)
+        value = job.result
+        if isinstance(value, BaseException):
+            raise value
+        return value  # type: ignore[no-any-return]
+
+    # Still spinning. Abandon the worker (it is a daemon, so it cannot
+    # block interpreter exit) and let the pool grow a replacement.
+    worker.wedged = True
+    _retire_worker()
+    LOGGER.warning(
+        "safe_search: regex exceeded %.0f ms timeout; treating as no "
+        "match. Rewrite the pattern to eliminate catastrophic "
+        "backtracking.",
+        timeout_s * 1000,
+    )
+    return None

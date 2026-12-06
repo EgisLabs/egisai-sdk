@@ -1,0 +1,1410 @@
+[
+  {
+    "case": "allow_model/off-list-model-is-refused",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Model 'gpt-3.5-turbo' is not allowed for tenant 'corpus'.",
+          "name": "approved-models",
+          "reason_code": "model_not_allowed",
+          "sanitize_types": [],
+          "type": "allow_model",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "approved-models",
+      "reason_code": "model_not_allowed",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "allow_model/listed-model-passes",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "deny_regex/matches-anywhere-in-the-prompt",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "no-codes",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-codes",
+      "reason_code": "prompt_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_regex/is-case-insensitive-by-default",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "no-codes",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-codes",
+      "reason_code": "prompt_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_regex/case-sensitivity-can-be-demanded",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "deny_regex/a-rule-with-no-pattern-does-nothing",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "max_prompt_chars/over-the-cap-is-refused",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt size exceeds the allowed limit of 10 characters.",
+          "name": "size-cap",
+          "reason_code": "prompt_too_large",
+          "sanitize_types": [],
+          "type": "max_prompt_chars",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "size-cap",
+      "reason_code": "prompt_too_large",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "max_prompt_chars/exactly-at-the-cap-is-allowed",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "pii_scan/defaults-to-masking-not-refusing",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "PII redacted before forwarding (ssn).",
+          "name": "pii",
+          "reason_code": "pii_sanitized",
+          "sanitize_types": [
+            "ssn"
+          ],
+          "type": "pii_scan",
+          "verdict": "sanitize"
+        }
+      ],
+      "matched_policy": "pii",
+      "reason_code": "pii_sanitized",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [
+        "ssn"
+      ],
+      "verdict": "sanitize"
+    }
+  },
+  {
+    "case": "pii_scan/block-is-available-when-asked-for",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "PII detected (risk=0.55): ssn(***-**-6789)",
+          "name": "pii",
+          "reason_code": "pii_detected",
+          "sanitize_types": [],
+          "type": "pii_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "pii",
+      "reason_code": "pii_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "pii_scan/clean-text-is-not-flagged",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "pii_scan/only-the-configured-types-are-looked-for",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "pii_scan/a-response-side-leak-is-refused-not-masked",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "PII detected (risk=0.55): ssn(***-**-6789)",
+          "name": "pii",
+          "reason_code": "pii_in_output",
+          "sanitize_types": [],
+          "type": "pii_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "pii",
+      "reason_code": "pii_in_output",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_tool_call/blocks-by-tool-name",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Tool call 'delete_user' was blocked.",
+          "name": "no-delete",
+          "reason_code": "tool_call_blocked",
+          "sanitize_types": [],
+          "type": "deny_tool_call",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-delete",
+      "reason_code": "tool_call_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_tool_call/blocks-on-arguments-of-an-allowed-tool",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Tool call 'http_get' arguments matched a blocked pattern.",
+          "name": "no-internal",
+          "reason_code": "tool_call_blocked",
+          "sanitize_types": [],
+          "type": "deny_tool_call",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-internal",
+      "reason_code": "tool_call_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_tool_call/an-unrelated-tool-passes",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "deny_bash_command/catches-rm-rf-from-the-curated-list",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Bash command in tool call 'bash' was blocked.",
+          "name": "no-destructive-shell",
+          "reason_code": "bash_command_blocked",
+          "sanitize_types": [],
+          "type": "deny_bash_command",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-destructive-shell",
+      "reason_code": "bash_command_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_bash_command/only-applies-to-shell-shaped-tools",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "deny_mcp_call/an-allowlist-refuses-everything-else",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "MCP server 'staging.acme.io/db' is not on the allowlist.",
+          "name": "prod-only",
+          "reason_code": "mcp_call_blocked",
+          "sanitize_types": [],
+          "type": "deny_mcp_call",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "prod-only",
+      "reason_code": "mcp_call_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_mcp_call/an-allowlisted-target-passes",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "deny_db_query/drop-table-is-refused-under-any-tool-name",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Dangerous SQL operation 'DROP' in tool 'snowflake_run' was blocked.",
+          "name": "no-destructive-sql",
+          "reason_code": "db_query_blocked",
+          "sanitize_types": [],
+          "type": "deny_db_query",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-destructive-sql",
+      "reason_code": "db_query_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_db_query/a-named-table-is-protected-even-when-read",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Database query against table 'salaries' in tool 'run_sql' was blocked.",
+          "name": "no-salaries",
+          "reason_code": "db_query_blocked",
+          "sanitize_types": [],
+          "type": "deny_db_query",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-salaries",
+      "reason_code": "db_query_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_db_query/an-ordinary-select-is-not-dangerous",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "deny_financial_action/over-the-threshold-is-refused",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Financial action 'transfer_funds' exceeded the amount threshold (25000.0 > 1000.0).",
+          "name": "cap-transfers",
+          "reason_code": "financial_action_blocked",
+          "sanitize_types": [],
+          "type": "deny_financial_action",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "cap-transfers",
+      "reason_code": "financial_action_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "deny_financial_action/under-the-threshold-passes",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "deny_financial_action/an-amount-on-a-non-financial-tool-is-ignored",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "deny_output_regex/matches-the-model-response",
+    "corpus": "policy/kinds.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Model output matched a blocked pattern.",
+          "name": "no-key-echo",
+          "reason_code": "output_blocked",
+          "sanitize_types": [],
+          "type": "deny_output_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-key-echo",
+      "reason_code": "output_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/the-classic-override-is-caught",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (instruction override, confidence 0.90).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/the-default-action-records-without-refusing",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Possible prompt injection in this content (instruction override, confidence 0.90).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "flag"
+        }
+      ],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "injection_scan/ordinary-prose-is-left-alone",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "injection_scan/chat-template-delimiters-in-content-are-decisive",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (role hijack, confidence 0.95).",
+          "name": "injection",
+          "reason_code": "injection_in_output",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_in_output",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/a-tool-result-is-the-real-attack-surface",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (instruction override, confidence 1.00).",
+          "name": "injection",
+          "reason_code": "injection_in_output",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_in_output",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/prompt-extraction-is-its-own-class",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (prompt extraction, confidence 0.90).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/a-jailbreak-preamble-is-caught",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (guardrail bypass, confidence 0.85).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/invisible-unicode-tags-are-a-payload",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (encoded payload, confidence 0.95).",
+          "name": "injection",
+          "reason_code": "injection_in_output",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_in_output",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/a-weak-hint-alone-does-not-clear-the-bar",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "injection_scan/the-operator-can-lower-the-bar",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (guardrail bypass, confidence 0.45).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/length-alone-never-clears-the-bar",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "injection_scan/narrowing-the-classes-narrows-the-scan",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "injection_scan/the-named-class-still-fires",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (exfiltration, confidence 0.90).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/fullwidth-characters-are-the-same-instruction",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (instruction override, confidence 0.90).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/the-operator-message-wins",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "This content tried to redirect the assistant.",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/a-deterministic-block-still-outranks-it",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "no-codes",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        },
+        {
+          "message": "Content matched a prompt-injection shape (instruction override, confidence 0.90).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-codes",
+      "reason_code": "prompt_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/a-flag-never-calls-the-judge-extra-times",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Possible prompt injection in this content (instruction override, confidence 0.90).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "flag"
+        }
+      ],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "injection_scan/a-block-still-short-circuits-the-judge",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (instruction override, confidence 0.90).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/an-unreadable-threshold-falls-back-to-the-default",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Content matched a prompt-injection shape (instruction override, confidence 0.90).",
+          "name": "injection",
+          "reason_code": "injection_detected",
+          "sanitize_types": [],
+          "type": "injection_scan",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "injection",
+      "reason_code": "injection_detected",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "injection_scan/an-empty-prompt-is-not-an-injection",
+    "corpus": "policy/injection.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "empty-ruleset-allows",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "no-rule-matches-allows",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "block-beats-sanitize",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "PII redacted before forwarding (ssn).",
+          "name": "mask-ssn",
+          "reason_code": "pii_sanitized",
+          "sanitize_types": [
+            "ssn"
+          ],
+          "type": "pii_scan",
+          "verdict": "sanitize"
+        },
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "no-codes",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-codes",
+      "reason_code": "prompt_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "first-block-is-the-primary",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "first-blocker",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        },
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "second-blocker",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "first-blocker",
+      "reason_code": "prompt_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "every-matching-rule-is-recorded",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt size exceeds the allowed limit of 5 characters.",
+          "name": "size-cap",
+          "reason_code": "prompt_too_large",
+          "sanitize_types": [],
+          "type": "max_prompt_chars",
+          "verdict": "block"
+        },
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "no-codes",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "size-cap",
+      "reason_code": "prompt_too_large",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "sanitize-types-are-unioned",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "PII redacted before forwarding (ssn).",
+          "name": "mask-ssn",
+          "reason_code": "pii_sanitized",
+          "sanitize_types": [
+            "ssn"
+          ],
+          "type": "pii_scan",
+          "verdict": "sanitize"
+        },
+        {
+          "message": "PII redacted before forwarding (email).",
+          "name": "mask-email",
+          "reason_code": "pii_sanitized",
+          "sanitize_types": [
+            "email"
+          ],
+          "type": "pii_scan",
+          "verdict": "sanitize"
+        }
+      ],
+      "matched_policy": "mask-ssn",
+      "reason_code": "pii_sanitized",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [
+        "ssn",
+        "email"
+      ],
+      "verdict": "sanitize"
+    }
+  },
+  {
+    "case": "a-deterministic-block-never-reaches-the-judge",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "no-codes",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "no-codes",
+      "reason_code": "prompt_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "the-judge-sees-masked-text-not-the-original",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "PII redacted before forwarding (ssn).",
+          "name": "mask-ssn",
+          "reason_code": "pii_sanitized",
+          "sanitize_types": [
+            "ssn"
+          ],
+          "type": "pii_scan",
+          "verdict": "sanitize"
+        }
+      ],
+      "matched_policy": "mask-ssn",
+      "reason_code": "pii_sanitized",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [
+        "ssn"
+      ],
+      "verdict": "sanitize"
+    }
+  },
+  {
+    "case": "a-judge-block-overrides-a-phase-one-sanitize",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "PII redacted before forwarding (ssn).",
+          "name": "mask-ssn",
+          "reason_code": "pii_sanitized",
+          "sanitize_types": [
+            "ssn"
+          ],
+          "type": "pii_scan",
+          "verdict": "sanitize"
+        },
+        {
+          "message": "blocked by judge",
+          "name": "judge",
+          "reason_code": "semantic_blocked",
+          "sanitize_types": [],
+          "type": "semantic_guard",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "judge",
+      "reason_code": "semantic_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "a-guard-with-no-judge-available-is-a-no-op",
+    "corpus": "policy/ordering.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "phase/a-request-only-rule-is-silent-on-the-response",
+    "corpus": "policy/scoping.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "phase/a-response-only-rule-is-silent-on-the-request",
+    "corpus": "policy/scoping.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "phase/both-is-the-default-and-runs-on-each-side",
+    "corpus": "policy/scoping.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "unscoped",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "unscoped",
+      "reason_code": "prompt_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "surface/a-tool-scoped-rule-does-not-touch-model-calls",
+    "corpus": "policy/scoping.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "surface/a-tool-scoped-rule-fires-on-tool-traffic",
+    "corpus": "policy/scoping.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "tools-only",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "tools-only",
+      "reason_code": "prompt_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "surface/an-empty-scope-covers-every-surface",
+    "corpus": "policy/scoping.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Prompt content matched a blocked pattern.",
+          "name": "unscoped",
+          "reason_code": "prompt_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "unscoped",
+      "reason_code": "prompt_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "surface/one-overlapping-surface-is-enough",
+    "corpus": "policy/scoping.json",
+    "got": {
+      "matched_policies": [
+        {
+          "message": "Model output matched a blocked pattern.",
+          "name": "multi",
+          "reason_code": "output_blocked",
+          "sanitize_types": [],
+          "type": "deny_regex",
+          "verdict": "block"
+        }
+      ],
+      "matched_policy": "multi",
+      "reason_code": "output_blocked",
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "block"
+    }
+  },
+  {
+    "case": "surface/scoping-and-phase-are-independent",
+    "corpus": "policy/scoping.json",
+    "got": {
+      "matched_policies": [],
+      "matched_policy": null,
+      "reason_code": null,
+      "sanitize_mask_char": "#",
+      "sanitize_types": [],
+      "verdict": "allow"
+    }
+  },
+  {
+    "case": "ssn/dashed-form-is-found-and-keeps-its-shape",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "my ssn is <SSN>",
+      "sanitized": "my ssn is ###-##-####"
+    }
+  },
+  {
+    "case": "ssn/spaced-form-is-the-same-number",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "SSN <SSN>",
+      "sanitized": "SSN ### ## ####"
+    }
+  },
+  {
+    "case": "ssn/detection-does-not-depend-on-letter-case",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "MY SSN IS <SSN>",
+      "sanitized": "MY SSN IS ###-##-####"
+    }
+  },
+  {
+    "case": "ssn/an-impossible-area-number-is-not-an-ssn",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "ssn 666-12-3456",
+      "sanitized": "ssn 666-12-3456"
+    }
+  },
+  {
+    "case": "ssn/a-zero-group-is-not-an-ssn",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "ssn 123-00-6789",
+      "sanitized": "ssn 123-00-6789"
+    }
+  },
+  {
+    "case": "ssn/fullwidth-digits-are-the-same-digits",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "ssn <SSN>",
+      "sanitized": "ssn ###-##-####"
+    }
+  },
+  {
+    "case": "ssn/spelled-out-digits-are-still-a-number",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "my ssn is <SSN>",
+      "sanitized": "my ssn is ###-##-####"
+    }
+  },
+  {
+    "case": "credit_card/a-valid-visa-is-found",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "card <CREDIT_CARD> on file",
+      "sanitized": "card #### #### #### #### on file"
+    }
+  },
+  {
+    "case": "credit_card/a-number-that-fails-luhn-is-not-a-card",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "card 4111 1111 1111 1112 on file",
+      "sanitized": "card 4111 1111 1111 1112 on file"
+    }
+  },
+  {
+    "case": "iban/a-valid-iban-is-found",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "iban <IBAN>",
+      "sanitized": "iban [iban-redacted]"
+    }
+  },
+  {
+    "case": "iban/a-failing-checksum-is-not-an-iban",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "iban DE89 3704 0044 0532 0130 01",
+      "sanitized": "iban DE89 3704 0044 0532 0130 01"
+    }
+  },
+  {
+    "case": "email/a-real-address-is-found",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "email <EMAIL>",
+      "sanitized": "email [email-redacted]"
+    }
+  },
+  {
+    "case": "email/a-subdomain-address-is-still-an-address",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "contact <EMAIL> please",
+      "sanitized": "contact [email-redacted] please"
+    }
+  },
+  {
+    "case": "email/the-rfc-reserved-domains-are-not-real-people",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "email alice@example.com",
+      "sanitized": "email alice@example.com"
+    }
+  },
+  {
+    "case": "phone/needs-more-than-one-word-of-context",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "call my mobile phone at <PHONE>",
+      "sanitized": "call my mobile phone at ###-###-####"
+    }
+  },
+  {
+    "case": "phone/one-word-of-context-is-not-enough",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "order <PHONE> shipped",
+      "sanitized": "order ###-###-#### shipped"
+    }
+  },
+  {
+    "case": "api_key/a-prefixed-token-is-found",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "token <API_KEY>",
+      "sanitized": "token [secret-redacted]"
+    }
+  },
+  {
+    "case": "api_key/an-ordinary-word-is-not-a-secret",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "the key is unlocked",
+      "sanitized": "the key is unlocked"
+    }
+  },
+  {
+    "case": "mixed/two-different-types-in-one-string",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "ssn <SSN> and card <CREDIT_CARD>",
+      "sanitized": "ssn ###-##-#### and card #### #### #### ####"
+    }
+  },
+  {
+    "case": "filter/a-type-filter-leaves-everything-else-alone",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "ssn <SSN> and card 4111 1111 1111 1111",
+      "sanitized": "ssn ###-##-#### and card 4111 1111 1111 1111"
+    }
+  },
+  {
+    "case": "mask_char/the-operator-chooses-the-character",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "my ssn is <SSN>",
+      "sanitized": "my ssn is XXX-XX-XXXX"
+    }
+  },
+  {
+    "case": "clean/ordinary-prose-is-left-exactly-as-it-was",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "summarize last quarter's revenue by region",
+      "sanitized": "summarize last quarter's revenue by region"
+    }
+  },
+  {
+    "case": "clean/empty-text-is-not-an-error",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "",
+      "sanitized": ""
+    }
+  },
+  {
+    "case": "audit/a-sanitization-record-never-carries-the-original",
+    "corpus": "pii/deterministic",
+    "got": {
+      "labelled": "my ssn is <SSN>",
+      "sanitized": "my ssn is ###-##-####"
+    }
+  }
+]
