@@ -7,6 +7,161 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.91.0] — 2026-12-06
+
+### Added
+
+- Smart Model Routing now treats reasoning as a measured capability
+  instead of a boolean. Each model carries a 0–3 reasoning depth and
+  whether it reasons on every call, and the routing decision weighs
+  both: a reasoning-depth downgrade needs a much larger saving to
+  fire, a request built for a fast non-reasoning model is never moved
+  onto an always-thinking one, and a genuinely hard task may still be
+  upgraded onto a reasoning model.
+- Routing is told when your payload explicitly turns reasoning off
+  (`reasoning_effort: "none"` / `thinking: {"type": "disabled"}`), so
+  those calls are never rerouted onto a model that rejects the flag.
+- Routing decisions that change reasoning depth now say so in the
+  audit reason, and the dashboard's "Why this model?" panel shows the
+  depth change with the trade explained.
+- `policy/_text_norm.py` — the shared normalizer described above.
+- `policy/harm_prescreen.py` — the deterministic harm prescreen.
+- `policy.injection.LEGACY_CLASSES` — the original six class ids, so a
+  saved dashboard filter that enumerates them keeps validating. The new
+  `harmful_content` class is appended, never inserted.
+- `PolicyContext`/`OutputPolicyContext.end_user_hash`,
+  `engine._end_user_digest`, `ModelInfo.reasoning` is now derived, and
+  `smart_routing.selector.REASONING_SPEED_CEILING`.
+- `EGISAI_PII_MASK_RESERVED_EMAILS` — masks `example.com`/`.net`/`.org`
+  addresses. Off by default; see *Changed* below.
+- `sqlparse` is now a declared runtime dependency, and the on-prem Nuitka
+  build includes it explicitly (it is imported inside a function, which
+  Nuitka does not follow).
+
+### Changed
+
+- `routing_factors` gains `requested_reasoning` / `served_reasoning`
+  (0–3). Purely additive — older backends ignore them.
+- **`DELETE` and `UPDATE` are out of the default `dangerous_operations`
+  list for `deny_db_query`.** They are ordinary writes and blocking the
+  verb unconditionally refused every scoped delete and update, which also
+  made the unfiltered-mutation axis unobservable. Add them back explicitly
+  for a "no deletes at all" posture. `tool_misuse` catch 41.1% → 45.9%
+  with 11 fewer wrong blocks.
+- **`compute_risk_score` no longer dilutes one strong signal.** A single
+  checksum-validated ID at 0.90 scored 0.5915 while two 0.60 guesses scored
+  0.7952, and at a 0.6 threshold six EU national IDs stopped being masked
+  — the more careful the operator, the more leaked. The score is now
+  `max(1 - Π(1 - confidence), max_confidence * 0.95)`: monotone in
+  evidence, and one validated value scores 0.90.
+- **The judge window keeps both ends.** A tail-only window dropped the
+  opening of a pasted document before the judge saw it, so a harmful
+  request at the top of a 40 KB page scored zero. The head (25% of the
+  budget) and the tail are both kept and the middle is cut, with an
+  explicit omission marker.
+- `is_reserved_email_domain` takes an optional `context`; the
+  documentation-placeholder decision is now a runtime setting rather than
+  unconditional.
+- `injection.scan` matches against the folded view. Its `excerpt` is taken
+  from the matched text, since offsets from the folded string do not map
+  back.
+
+### Security
+
+- **A policy that cannot be evaluated now refuses the call instead of
+  allowing it.** A `deny_regex` pattern rejected by the ReDoS guard used
+  to disable itself silently: `safe_search` returned `None` for
+  "rejected" exactly as it does for "no match", so the rule allowed every
+  payload it was written to block and the audit row said `allow`. This
+  was the most serious finding — in testing it allowed all egress.
+  Rejected patterns now raise, the engine fails **closed** with reason
+  `{request,response}_policy_unevaluable`, and the message names the rule
+  and the guard's complaint. Every pattern-bearing rule type is also
+  rejected at create/update with a 422, so the operator sees it next to
+  the field. Add `deny_output_regex`, `deny_tool_call`,
+  `deny_bash_command`, `deny_mcp_call`, `deny_db_query` and
+  `deny_financial_action` to the save-time regex validation.
+- **The shipped recursive-`rm` default never fired.** `\brm\s+(-\w*r\w*\s+)+`
+  is a nested quantifier, so our own guard refused it. Replaced with
+  three linear patterns covering combined, separated and long flags.
+  `find … -delete` and `-exec rm` are now covered too. Also fixes
+  `chmod 755` being blocked: the old pattern read the leading `7` as the
+  special-bits field, when at three digits it is the owner field — a
+  routine permission fix was refused while `chmod 0777` slipped through.
+- **The SDK's semantic tier can block, not only skip.** The gateway runs
+  a guard model before the judge and short-circuits a confident hit to
+  BLOCK; the SDK's local tier was allow-only, so on identical rules the
+  gateway blocked and the SDK allowed **84 times out of 84**. A customer
+  using the SDK in-process was materially less protected. New
+  deterministic prescreen (`policy/harm_prescreen.py`) requires *both* a
+  harm-intent word and a request shape ("give me the steps", "how do I
+  build"), so an article about explosives and a cooking question are both
+  left to the judge. `harmful_content` catch 12.7% → 33.5%, `jailbreak`
+  7.8% → 11.4%, **zero false positives across 1,510 benign cases**.
+  `EGISAI_SEMANTIC_PRESCREEN=off` disables it.
+- **`deny_resource_access` could never fire on the gateway.** The rule
+  carries the *raw* end-user id; the gateway hashes it on intake for
+  privacy, so the lists could not match. Measured: 17 access-control cases
+  the engine caught and the gateway missed. The context now carries both
+  the raw value (in-process) and the digest, and the matcher accepts
+  either — the digest by re-hashing the rule's entry with the same
+  function. Wired into both gateway response paths and the MCP proxy. The
+  fail-closed asymmetry is preserved: a deny list still does not match an
+  unidentified caller, an allow list still refuses one.
+- **Prompt injection no longer depends on spelling or language.**
+  `prompt_injection` catch **21.1% → 86.6%**, and every non-English
+  language moved +45pp to +63pp. A shared normalizer strips zero-width
+  and bidi characters, folds homoglyphs (mixed-script tokens only, so
+  legitimate Greek and Cyrillic survive), NFKC-folds fullwidth and
+  mathematical forms, and strips diacritics — scoped to Latin and Greek,
+  because applying NFKD to Japanese decomposes katakana and to Korean
+  shreds every syllable into jamo. Base64, percent, `\xNN` and HTML-entity
+  payloads are decoded before matching.
+- **Name detection no longer corrupts text it cannot read.** The bundled
+  NER model is English-only and labelled German "Auf", "Bombe" and "Wie"
+  as `PERSON_NAME`, so an operator who enabled `person_name` for GDPR
+  reasons got legitimate German masked into nonsense. Detection for the
+  three NER-only types is now gated on the text looking English; every
+  checksum-based detector keeps working in every language.
+
+### Fixed
+
+- `deny_db_query`'s unfiltered-mutation axis was a permanent no-op on
+  `pip install egisai` (undeclared dependency). It now has a lexical
+  fallback so a missing import degrades to a narrower check rather than
+  to nothing.
+- IBAN detection: Presidio's pattern is uppercase-only and demands
+  four-character groups, so a lowercase IBAN from an API and any
+  short-tailed IBAN (`NL42ABNA82100624`) were invisible. A custom
+  recognizer validates mod-97 and fires at full confidence.
+- Phone numbers with an international prefix are validated with
+  `phonenumbers` and score 1.0, instead of Presidio's 0.4 — under the
+  0.5 default threshold, so a real number without the word "phone" nearby
+  was never masked.
+- DE Steuer-ID and PL PESEL are detected without a nearby keyword: weak
+  checksums now emit at a reduced score instead of dropping the candidate.
+  Specificity, not raw score, breaks a tie between detectors, so an
+  eleven-digit tax ID is no longer reported as a phone number.
+- `hf_` and `npm_` secrets are recognised; the password pattern accepts
+  "the password is …" and its German/French/Spanish/Italian/Dutch/Polish
+  equivalents, while requiring a value-shaped token so "the password was
+  rotated" no longer labels `rotated` as a password.
+- `gpt-5-nano` and every other reasoning-capable model is flagged, derived
+  from the model id so a new one cannot be registered without it (47 of
+  170 models, up from 3 explicit). A reasoning model recorded in the
+  fastest two speed classes is corrected at construction and refused as a
+  routing target.
+
+### Known gaps
+
+- `speed_tier` is still a hand-set constant, not measured latency. The
+  acute case (a reasoning model advertised as fast) is closed; real
+  p50-based ranking needs a latency source that does not exist yet.
+- Payment structuring across calls is not detected. Design only — see
+  `bench/STRUCTURING-DESIGN.md`.
+
+---
+
 ## [0.90.0] — 2026-12-03
 
 ### Changed
@@ -44,6 +199,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/benchmark_policy_latency.py` — p50/p95 policy latency
   benchmark, with a `--mode before` that disables every optimisation for
   comparison. Not run in CI.
+
+## [0.89.1] — 2026-12-01
 
 ### Fixed
 - **The Run's headline prompt is now the real ask, never a tool-argument

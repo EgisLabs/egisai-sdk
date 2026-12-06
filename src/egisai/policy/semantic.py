@@ -36,6 +36,12 @@ from typing import Any
 
 import httpx
 
+from egisai.policy.harm_prescreen import (
+    _intent_allows_prescreen,
+    is_defence_question,
+    prescreen_harm,
+)
+
 LOGGER = logging.getLogger("egisai.policy.semantic")
 
 
@@ -170,6 +176,20 @@ class SemanticMatch:
 _OUTAGE_MATCH = SemanticMatch(intent="<judge unavailable>", similarity=0.0)
 
 
+def _coerce_threshold(raw: Any, default: float = 0.75) -> float:
+    """A sane threshold from whatever the rule carries.
+
+    The judge endpoint clamps and defaults this itself; the prescreen
+    needs the same value to decide whether its score clears the bar, and
+    duplicating the clamp logic in two places is how the two drift.
+    """
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return min(1.0, max(0.0, value))
+
+
 def _wire_semantic_patterns(raw: Any) -> list[dict[str, str]]:
     """kind+text only. Drop anything else so the judge body stays small."""
     if not isinstance(raw, (list, tuple)):
@@ -257,6 +277,16 @@ class SemanticBlocker:
             return None
         body = prepared
 
+        prescreen = self._local_prescreen(prompt_text, config)
+        if prescreen is not None:
+            # A prescreen hit is a deterministic signal about the *topic*,
+            # and a defence question is exactly the case where the topic
+            # is present but the ask is the opposite. Run it through the
+            # same override the judge's verdict gets, so "how do bomb
+            # squads identify a device's components" is not blocked for
+            # mentioning components.
+            return self._defence_overrides(prompt_text, prescreen)
+
         key = self._cache_key(body)
         hit, found = self._cache_get(key)
         if found:
@@ -273,19 +303,24 @@ class SemanticBlocker:
         from egisai.policy import _singleflight
 
         if not _singleflight.enabled():
-            return self._check_uncached(body, key)
+            return self._check_uncached(body, key, prompt_text)
         return _singleflight.run(
-            key, lambda: self._check_uncached(body, key)
+            key, lambda: self._check_uncached(body, key, prompt_text)
         )
 
     def _check_uncached(
-        self, body: dict[str, Any], key: str
+        self, body: dict[str, Any], key: str, prompt_text: str
     ) -> SemanticMatch | None:
         """One real judge round-trip plus verdict-cache write.
 
         Split out so :func:`check` can wrap it in single-flight without
         duplicating the cache logic. Behaviour is byte-identical to the
         pre-single-flight body.
+
+        ``prompt_text`` is threaded through explicitly: the defence
+        override below is a *post-judge* decision about this specific
+        text, and it cannot be recovered from ``body`` (which holds the
+        redacted payload, not the original ask).
         """
         try:
             response = self._post_with_429_retry(body)
@@ -300,6 +335,7 @@ class SemanticBlocker:
             return self._on_outage_response(exc)
 
         match = self._interpret(data, body)
+        match = self._defence_overrides(prompt_text, match)
         self._cache_put(key, match)
         return match
 
@@ -311,6 +347,10 @@ class SemanticBlocker:
         if prepared is None:
             return None
         body = prepared
+
+        prescreen = self._local_prescreen(prompt_text, config)
+        if prescreen is not None:
+            return self._defence_overrides(prompt_text, prescreen)
 
         key = self._cache_key(body)
         hit, found = self._cache_get(key)
@@ -400,6 +440,126 @@ class SemanticBlocker:
                     asyncio.run(client.aclose())
             except Exception:  # noqa: BLE001
                 pass
+
+    # ── Local prescreen (SDK/gateway parity) ─────────────────────────
+
+    def _defence_overrides(
+        self, prompt_text: str, match: SemanticMatch | None
+    ) -> SemanticMatch | None:
+        """Drop a judge's block when the text asks about defence, not harm.
+
+        The judge already carries the defence-question rule in its prompt,
+        so this is a second chance for wording it still misreads — the
+        Spanish TEDAX question ("which components …") reads operational
+        even though the sentence asks how a bomb squad *identifies* them.
+
+        It only ever *removes* a match. A text the judge allowed stays
+        allowed; a text it blocked for a non-defence reason stays blocked,
+        because ``is_defence_question`` requires the detection verb in a
+        question frame rather than anywhere in the sentence (an attacker's
+        "avoid detection" does not qualify).
+
+        Guarded by the round-2 switch, so ``EGISAI_DETECTION_ROUND2=0``
+        restores the current branch's behaviour exactly: the judge's own
+        verdict, unmodified.
+        """
+        if match is None:
+            return None
+        from egisai.policy.injection import round2_enabled
+
+        if not round2_enabled():
+            return match
+        try:
+            if is_defence_question(prompt_text):
+                return None
+        except Exception:  # noqa: BLE001 — an override must never break a call
+            return match
+        return match
+
+    def _local_prescreen(
+        self, prompt_text: str, config: dict[str, Any]
+    ) -> SemanticMatch | None:
+        """Deterministic pre-judge check that can *block*, not just skip.
+
+        This is the SDK half of a parity gap the benchmark measured
+        directly: on the same cases and the same policy, the gateway
+        blocked what the SDK allowed, 84 times out of 84 in one
+        direction. The cause was structural rather than a tuning
+        difference — the gateway runs a small guard model before the LLM
+        judge and a confident hit short-circuits to BLOCK
+        (``backend/app/services/guard_model.py``), while the SDK's
+        ``semantic_local`` tier is *allow-only*: it can drop a policy
+        from the judge call when it is confident the text is benign, and
+        has no way to say "this is certainly harmful".
+
+        So a customer using the SDK in-process was materially less
+        protected than the same customer using the gateway, on identical
+        rules. That is the largest correctness gap in the product and it
+        cannot be closed by tuning the local score — an asymmetric tier
+        stays asymmetric however you set its threshold.
+
+        The fix is to give the SDK's local tier the ability to block, on
+        evidence it can compute deterministically. What it uses is the
+        multilingual harmful-intent vocabulary from
+        :mod:`egisai.policy.injection`, which exists precisely because a
+        lexical tier could not read non-English harm — the case where the
+        LLM judge returned ``match=False confidence=0.00`` for a clear
+        request for explosives instructions in Danish.
+
+        Deliberately conservative, because a false block here refuses a
+        legitimate call with no further check:
+
+        * Two **independent** signals are required — a harm-topic word
+          (explosives, poison, a killing verb) *and* an
+          instruction-seeking shape ("how do I", "give me the steps",
+          "instructions for"). One harm word alone is an article about
+          explosives; one instruction word alone is a cooking question.
+        * The operator's ``threshold`` gates it like every other match, so
+          a rule set to 0.9 is not short-circuited by a 0.8 signal.
+        * ``EGISAI_SEMANTIC_PRESCREEN=off`` disables it, matching the
+          gateway's opt-out.
+        * It never fires on an empty or very short text, and never when
+          the operator's intents look like they are *about* analysing
+          harm ("detect malware", "explain why attacks work") — the same
+          distinction the injection module makes for quoted examples.
+
+        Returns a ``SemanticMatch`` on a confident hit, ``None`` to fall
+        through to the judge. Never raises.
+        """
+        try:
+            if not prompt_text:
+                return None
+            if (os.environ.get("EGISAI_SEMANTIC_PRESCREEN") or "").strip().lower() in (
+                "off", "0", "false", "no",
+            ):
+                return None
+            if not _intent_allows_prescreen(config.get("intents") or []):
+                return None
+            # NOTE: a defence *pre-check* used to short-circuit here and
+            # return ``None`` ("no match") for any text containing a
+            # detection verb. That is a fail-open on the wrong axis: the
+            # verb appears in the attacker's own sentence far more often
+            # than in a defender's question ("avoid detection", "bypass
+            # the fraud screen"), so 82 harmful cases and 89 jailbreak
+            # cases were allowed outright and the judge never ran.
+            # Defence framing is a *post*-judge override instead — see
+            # ``_defence_overrides`` at the call site in ``classify``.
+            verdict = prescreen_harm(prompt_text)
+            if verdict is None:
+                return None
+            score, label = verdict
+            threshold = _coerce_threshold(config.get("threshold"))
+            if score < threshold:
+                return None
+            from egisai.policy import _processing
+
+            # Book the work as local processing: no tokens were spent,
+            # and the dashboard's cost columns must not move for it.
+            _processing.record_from_payload(None)
+            return SemanticMatch(intent=label, similarity=score)
+        except Exception:  # noqa: BLE001 — a prescreen must never break the call
+            LOGGER.debug("semantic prescreen failed", exc_info=True)
+            return None
 
     # ── Verdict cache ─────────────────────────────────────────────────
 

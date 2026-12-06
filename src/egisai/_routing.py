@@ -217,6 +217,10 @@ class CallShape:
     #: Output ceiling the caller asked for; ``0`` means unspecified.
     max_output_tokens: int = 0
     uses_prompt_caching: bool = False
+    #: True when the caller's payload explicitly turned reasoning off
+    #: (``reasoning_effort: "none"`` / ``thinking.type: "disabled"``).
+    #: The platform keeps such a call off models that reject the flag.
+    disables_reasoning: bool = False
 
 
 def _blocks_have(content: Any, key: str) -> bool:
@@ -235,6 +239,49 @@ def _blocks_have_image(content: Any) -> bool:
         isinstance(block, dict) and block.get("type") in _IMAGE_PART_TYPES
         for block in content
     )
+
+
+#: Effort values meaning "do not think". ``minimal`` is deliberately
+#: absent — it still spends reasoning tokens on every vendor that
+#: accepts it, so it is not an off-switch.
+_REASONING_OFF_EFFORTS = frozenset({"none"})
+
+
+def _payload_disables_reasoning(payload: dict[str, Any]) -> bool:
+    """Did the caller's own payload explicitly ask for NO reasoning?
+
+    Covers both spellings a patched client can send:
+    ``reasoning_effort: "none"`` (OpenAI / xAI / DeepSeek chat shape),
+    ``reasoning: {"effort": "none"}`` (Responses shape), and
+    ``thinking: {"type": "disabled"}`` (Anthropic / GLM / Kimi shape).
+
+    Best-effort by design: anything unrecognisable reads as "did not
+    ask", which imposes no restriction beyond what the selector
+    already applies.
+    """
+    try:
+        effort = payload.get("reasoning_effort")
+        if (
+            isinstance(effort, str)
+            and effort.strip().lower() in _REASONING_OFF_EFFORTS
+        ):
+            return True
+        reasoning = payload.get("reasoning")
+        if isinstance(reasoning, dict):
+            nested = reasoning.get("effort")
+            if (
+                isinstance(nested, str)
+                and nested.strip().lower() in _REASONING_OFF_EFFORTS
+            ):
+                return True
+        thinking = payload.get("thinking")
+        if isinstance(thinking, dict):
+            kind = thinking.get("type")
+            if isinstance(kind, str) and kind.strip().lower() == "disabled":
+                return True
+    except Exception:  # noqa: BLE001 — shape detection never raises
+        return False
+    return False
 
 
 def inspect_payload(payload: Any) -> CallShape:
@@ -277,6 +324,7 @@ def inspect_payload(payload: Any) -> CallShape:
             has_images=has_images,
             max_output_tokens=max(0, max_output),
             uses_prompt_caching=uses_caching,
+            disables_reasoning=_payload_disables_reasoning(payload),
         )
     except Exception:  # noqa: BLE001
         LOGGER.debug("call-shape inspection failed", exc_info=True)
@@ -302,7 +350,8 @@ def _cache_key(
     # they must not share a cache entry.
     h.update(
         f"{int(shape.has_tools)}:{int(shape.has_images)}:"
-        f"{shape.max_output_tokens}:{int(shape.uses_prompt_caching)}".encode()
+        f"{shape.max_output_tokens}:{int(shape.uses_prompt_caching)}:"
+        f"{int(shape.disables_reasoning)}".encode()
     )
     h.update(b"\x00")
     h.update(",".join(sorted(providers)).encode())
@@ -367,6 +416,7 @@ def maybe_route(
             has_images=call_shape.has_images,
             max_output_tokens=call_shape.max_output_tokens,
             uses_prompt_caching=call_shape.uses_prompt_caching,
+            disables_reasoning=call_shape.disables_reasoning,
             available_providers=providers,
             agent_id=agent_id,
             timeout_s=_ROUTE_TIMEOUT_S,

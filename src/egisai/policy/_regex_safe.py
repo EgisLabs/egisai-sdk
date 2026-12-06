@@ -217,6 +217,99 @@ def safe_compile(pattern: str, flags: int = 0) -> re.Pattern[str]:
     return re.compile(pattern, flags)
 
 
+class RegexGuardTimeout(RuntimeError):
+    """``safe_search_or_raise`` gave up on a pattern that would not terminate.
+
+    Raised (rather than swallowed into "no match") so a caller that
+    *must* not silently under-enforce can turn it into a visible
+    failure. See :func:`safe_search_or_raise`.
+    """
+
+
+def _compile_or_none(
+    pattern: str | re.Pattern[str], flags: int
+) -> tuple[re.Pattern[str] | None, str | None]:
+    """Compile, returning ``(compiled, rejection_reason)``.
+
+    The rejection reason is a short operator-facing string, or ``None``
+    on success. Shared by the swallow-and-warn and raise-on-failure
+    entry points so the two can never disagree about what is unsafe.
+    """
+    try:
+        return (
+            pattern if isinstance(pattern, re.Pattern) else safe_compile(pattern, flags)
+        ), None
+    except UnsafePatternError as exc:
+        return None, str(exc)
+    except re.error as exc:
+        return None, f"invalid regular expression: {exc}"
+
+
+def safe_search_or_raise(
+    pattern: str | re.Pattern[str],
+    text: str,
+    flags: int = 0,
+    *,
+    timeout_s: float = DEFAULT_REGEX_TIMEOUT_S,
+) -> re.Match[str] | None:
+    """``safe_search`` that raises instead of silently returning no-match.
+
+    The difference matters for a *security* control. ``safe_search``
+    treats a rejected or timed-out pattern as "no match", which is the
+    right call for a hint-level detector (a broken rule must never
+    break the customer's call path) and exactly the wrong call for a
+    rule whose whole job is to refuse traffic: a rule that silently
+    stops matching is a rule that silently stops enforcing, and the
+    operator sees a green dashboard.
+
+    Two failure classes are surfaced:
+
+    ``UnsafePatternError`` / ``re.error``
+        The pattern cannot be compiled at all. Raised before any text
+        is examined, so the caller learns on the first governed call.
+    ``RegexGuardTimeout``
+        The pattern compiled but did not finish inside ``timeout_s``
+        for this input. Raised so the caller can fail closed rather
+        than let the payload through.
+
+    Input longer than ``_MAX_INPUT_LEN`` is truncated exactly as
+    ``safe_search`` truncates it — that is a deliberate, documented
+    scope limit rather than a failure.
+    """
+    if not isinstance(text, str):
+        return None
+    if len(text) > _MAX_INPUT_LEN:
+        text = text[:_MAX_INPUT_LEN]
+
+    compiled, reason = _compile_or_none(pattern, flags)
+    if compiled is None:
+        raise UnsafePatternError(reason or "pattern rejected by the regex guard")
+
+    result_box: list[re.Match[str] | None] = [None]
+    exc_box: list[BaseException | None] = [None]
+
+    def _runner() -> None:
+        try:
+            result_box[0] = compiled.search(text)
+        except BaseException as e:  # noqa: BLE001 — propagate via box
+            exc_box[0] = e
+
+    worker = threading.Thread(target=_runner, name="egisai-regex-safe", daemon=True)
+    worker.start()
+    worker.join(timeout=timeout_s)
+    if worker.is_alive():
+        raise RegexGuardTimeout(
+            f"regex exceeded the {timeout_s * 1000:.0f} ms safety budget; "
+            "the pattern is treated as unsafe for this input"
+        )
+    if exc_box[0] is not None:
+        raise RegexGuardTimeout(
+            f"regex match raised {exc_box[0].__class__.__name__}; the pattern "
+            "could not be evaluated for this input"
+        )
+    return result_box[0]
+
+
 def safe_search(
     pattern: str | re.Pattern[str],
     text: str,

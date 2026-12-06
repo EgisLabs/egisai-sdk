@@ -131,6 +131,35 @@ def test_unknown_identity_is_blocked_under_an_allowlist() -> None:
     assert decision.verdict == "block"
 
 
+def test_allow_unattributed_must_be_opted_into() -> None:
+    """The escape hatch for deployments whose traffic never carries a
+    role is opt-in, and it only relaxes the *unattributed* case.
+
+    Default-off matters: the strict behaviour above is a shipped
+    security property, so a config key that silently relaxed it would
+    turn every existing allowlist into a no-op.
+    """
+    config = {"resource_patterns": [r"payroll"], "allow_roles": ["hr"]}
+    ctx = _ctx(tool_calls=[_call("read", {"path": "/payroll/2026.csv"})])
+
+    # Explicit opt-in lets an unattributed read through …
+    opted_in = _rule({**config, "allow_unattributed": True})
+    assert evaluate_output_policies([opted_in], ctx).verdict == "allow"
+
+    # … but an attributed caller outside the list is still refused, so
+    # the flag cannot be used to disable the control entirely.
+    wrong_role = _ctx(
+        tool_calls=[_call("read", {"path": "/payroll/2026.csv"})],
+        user_role="intern",
+    )
+    assert evaluate_output_policies([opted_in], wrong_role).verdict == "block"
+
+    # And anything other than a literal True leaves the strict default.
+    for not_true in (False, None, 0, "true"):
+        rule = _rule({**config, "allow_unattributed": not_true})
+        assert evaluate_output_policies([rule], ctx).verdict == "block"
+
+
 # ── blocklist: named roles / users are refused ────────────────────────
 
 

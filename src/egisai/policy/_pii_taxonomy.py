@@ -167,6 +167,7 @@ CANONICAL_TYPES: tuple[PiiTypeSpec, ...] = (
             "IT_PASSPORT",
             "IN_PASSPORT",
             "KR_PASSPORT",
+            "EGIS_PASSPORT",
         }),
     ),
     PiiTypeSpec(
@@ -248,7 +249,7 @@ CANONICAL_TYPES: tuple[PiiTypeSpec, ...] = (
             "Validated by length + nearby keyword context."
         ),
         example="+1 (415) 555-0124",
-        presidio_entities=frozenset({"PHONE_NUMBER"}),
+        presidio_entities=frozenset({"PHONE_NUMBER", "EGIS_PHONE"}),
     ),
     PiiTypeSpec(
         id="address",

@@ -65,10 +65,35 @@ from egisai.policy._pii_helpers import (
 
 _KEY_PREFIX_RE = re.compile(
     r"(?:"
-    r"(?:sk|pk|api|key|token|secret|bearer|ghp|gho|ghu|ghs|ghr|glpat|"
-    r"AKIA|ASIA|xox[bpsar]|eyJ|sl\.)"
+    # AWS access-key IDs first: total length is fixed at 20 characters
+    # (4-char prefix + 16-char body), which is shorter than the generic
+    # body floor below. Listing the AWS prefixes in the generic branch
+    # looked right and matched nothing — every AWS key fell through and
+    # shipped unmasked. See the mirrored note in ``pii._KEY_RE``.
+    r"\b(?:AKIA|ASIA|AGPA|AIDA|AIPA|ANPA|ANVA|AROA|APKA)[A-Z0-9]{16}\b"
+    r"|"
+    # Well-known vendor prefixes. The list is deliberately explicit
+    # rather than a generic "word + separator" shape: a bare
+    # ``prefix_<random>`` pattern matches file names, env-var names and
+    # test IDs, and an api_key detector that fires on those is one an
+    # operator turns off.
+    #
+    # ``hf_`` (Hugging Face), ``npm_`` (npm automation tokens) and
+    # ``SG.`` (SendGrid) are here because they are the modern prefixes
+    # that appear in agent traffic most often — an agent reading a config
+    # file, an MCP tool returning a deployment environment, a support
+    # ticket pasted into a chat. All are long, high-entropy and
+    # unmistakable once the prefix is recognised.
+    r"(?:"
+    r"sk|pk|api|key|token|secret|bearer|ghp|gho|ghu|ghs|ghr|glpat|"
+    r"SG\.|xox[bpsar]|eyJ|sl\.|hf|npm|pypi|do|gh|gl|shp|shpat|"
+    r"sg|xoxb|xoxp|dt0|ntn|ops_|pat"
+    r")"
     r"[\-_]?"
-    r"[A-Za-z0-9\-_\.]{20,80}"
+    # Ends on an alphanumeric — see the note in ``pii._KEY_RE``: a greedy
+    # class that allows ``.`` swallows the sentence's full stop, so the
+    # span ran one character past the key.
+    r"[A-Za-z0-9\-_\.]{19,79}[A-Za-z0-9]"
     r")"
 )
 _KEY_BLOB_RE = re.compile(r"\b[A-Za-z0-9+/\-_]{32,128}={0,2}\b")
@@ -231,7 +256,23 @@ def _context_boost(text: str, start: int, end: int, window: int = 60) -> float:
 # operator ``ssn`` type in ``_pii_taxonomy.py``.
 
 _SSN_STRUCTURAL_RE = re.compile(
-    r"\b(?!000|666|9\d\d)\d{3}[\-\s]?(?!00)\d{2}[\-\s]?(?!0000)\d{4}\b"
+    # The separator is optional but **all-or-nothing**: either both groups
+    # are separated (`123-45-6789`, `123 45 6789`) or neither is
+    # (`123456789`).
+    #
+    # Why not `[\-\s]?` (fully optional, the shipped shape): it made the
+    # pattern "any nine digits", so `10432 9531` matched by taking `10432`
+    # as `\d{3}\d{2}` and ` 9531` as `\d{4}` — an Italian phone number
+    # reported as a US SSN. A *mixed* separator is the specific defect.
+    #
+    # Why not requiring a separator (my first fix): 90 of the corpus's 200
+    # SSN cases are bare nine digits in structured data
+    # (`{"ssn": "147195239"}`), and an SSN genuinely does appear that way.
+    # Dropping them cost 3.1 percentage points of PII catch.
+    #
+    # The backreference keeps the two separators consistent, which is what
+    # a human writes and what a JSON dump produces.
+    r"\b(?!000|666|9\d\d)\d{3}([-\s]?)(?!00)\d{2}\1(?!0000)\d{4}\b"
 )
 
 
@@ -252,15 +293,13 @@ class StructuralSsnRecognizer(PatternRecognizer):
                 regex=_SSN_STRUCTURAL_RE.pattern,
                 # Deliberately lower than Presidio's ``UsSsnRecognizer``
                 # (``0.85`` on its hyphenated pattern) so the
-                # higher-confidence native recognizer wins on dedup
-                # when both fire on a real SSN. Floor chosen to clear
+                # higher-confidence native recognizer wins on dedup when
+                # both fire on a real SSN. The floor has to clear
                 # ``compute_risk_score``'s default threshold (``0.5``)
-                # solo when this is the only signal — the engine's
-                # aggregation is roughly
-                # ``risk ≈ (0.3·conf + 0.15)/(1.15+0.3·conf)·2`` so a
-                # 0.55 confidence falls below 0.5 and the verdict
-                # silently reverts to ``allow`` even though the SSN
-                # was detected. 0.75 keeps comfortable headroom.
+                # solo, because a single finding is now scored on its own
+                # evidence (see ``compute_risk_score``: the score is at
+                # least ``confidence * 0.95``), so 0.75 scores 0.7125 and
+                # keeps comfortable headroom.
                 score=0.75,
             )
         ]
@@ -280,7 +319,30 @@ class StructuralSsnRecognizer(PatternRecognizer):
 # keyword can't be deterministically distinguished from prose.
 
 _PASSWORD_RE = re.compile(
-    r"(?i)\b(?:password|passwd|pwd|passphrase)\s*[:=]\s*([^\s\n\r,;]+)"
+    # The connector between the label and the value. The original regex
+    # required ``:`` or ``=`` immediately after the keyword, which meant
+    # the two most common English phrasings — "the password is hunter2"
+    # and "password: hunter2!" — only matched the colon form. Copulas
+    # ("is", "was") and the German/French/Spanish/Italian/Dutch/Polish
+    # equivalents are now accepted too, because an operator whose prompt
+    # is in German writes "das Passwort ist …".
+    r"(?i)\b(?:password|passwd|pwd|passphrase|passwort|kennwort"
+    r"|mot\s+de\s+passe|contraseña|contrasena|parola\s+d'ordine"
+    r"|wachtwoord|hasło|haslo|heslo|adgangskode|lösenord|losenord"
+    r"|şifre|sifre|salasana)\b"
+    r"\s*(?:[:=]|\bis\b|\bwas\b|\bsind\b|\bist\b|\best\b|\bes\b"
+    r"|\bè\b|\bé\b|\bär\b|\bar\b|\bjest\b|\bje\b)\s*"
+    r"[\"']?"
+    # The value must *look like a value*. A copula connector broadened
+    # the pattern enough that ordinary prose started matching — "the
+    # password was rotated yesterday" labelled `rotated` as a password.
+    # Requiring two of {lower, upper, digit, symbol} in at least eight
+    # characters keeps "hunter2!" and "Tr0ub4dor&3" while rejecting every
+    # English word: a plain dictionary word has one character class.
+    r"(?=[^\s\n\r,;]{8,})"
+    r"(?=(?:[^\s\n\r,;]*[a-z]){2})"
+    r"(?=(?:[^\s\n\r,;]*[A-Z0-9!@#$%^&*()_+\-=\[\]{};:'\",.<>/?\\|`~]){2})"
+    r"([^\s\n\r,;\"']{8,})"
 )
 
 
@@ -506,6 +568,303 @@ class MastercardRangeRecognizer(PatternRecognizer):
 _ES_NIF_RE = re.compile(r"\b(?:[XYZ]\d{7}|\d{8})[A-Z]\b", re.IGNORECASE)
 
 
+#: IBAN shape, country-agnostic.
+#:
+#: Presidio's built-in pattern is
+#: ``([A-Z]{2}[0-9]{2}(?:[ -]?[A-Z0-9]{4}){2,6})...`` scored at 0.5, and
+#: it misses two shapes that real IBANs take:
+#:
+#: * **Uppercase-only classes.** ``[A-Z0-9]`` with no ``re.IGNORECASE``
+#:   (which Presidio does not set on that pattern) means a lowercase
+#:   IBAN — which is how most APIs and copy-paste from a PDF deliver it
+#:   — never matches at all.
+#: * **A short final group.** NL IBANs end in a 2-digit group
+#:   (``NL42ABNA82100624``), DE in 2, and the built-in pattern's
+#:   ``{2,6}`` groups of four forces a minimum of 10 characters after the
+#:   country code. ``NL42ABNA82100624`` is 18 characters, which fits the
+#:   overall 15–34 range but not that grouping.
+#:
+#: So the pattern below is anchored only on the country code plus the
+#: length range, and the mod-97 checksum in ``validate_result`` does the
+#: real work. A random alphanumeric run of the right length passes mod-97
+#: once in 97 tries, which is why the checksum is load-bearing rather
+#: than decorative.
+#: IBAN shapes, split into two patterns for the same reason Presidio's
+#: single pattern failed on both:
+#:
+#: * **Compact** — no separators at all, any length 15–32 body characters.
+#:   ``DE543704433350660976`` and ``NL42ABNA82100624`` are both this
+#:   shape, and they differ in total length, so the pattern cannot assume
+#:   a group count. This is what an API returns.
+#: * **Spaced** — groups of four separated by single spaces, with an
+#:   optional final short group: ``DE54 3704 4333 5066 0976`` and
+#:   ``IT32 X054 3754 1889 8084 8039 3``. This is what a human types.
+#:
+#: A single pattern cannot serve both without either over-matching into
+#: the next word (the bug on the first attempt) or rejecting the compact
+#: form. Two anchored patterns can, and ``validate_result`` validates the
+#: concatenation of whichever matched.
+_IBAN_COMPACT_RE = re.compile(
+    r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,28}(?![A-Za-z0-9])", re.IGNORECASE
+)
+_IBAN_SPACED_RE = re.compile(
+    r"\b[A-Z]{2}\d{2}(?:[ ][A-Z0-9]{4}){2,7}(?:[ ][A-Z0-9]{1,3})?"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_IBAN_PATTERNS = (_IBAN_COMPACT_RE, _IBAN_SPACED_RE)
+
+
+class EgisIbanRecognizer(PatternRecognizer):
+    """IBAN with ISO 7064 mod-97 validation, case- and grouping-tolerant.
+
+    Replaces Presidio's own ``IbanRecognizer`` for the same reason the EU
+    recognizers below exist: the built-in one assumes uppercase and a
+    four-character grouping, so a valid IBAN delivered by an API in
+    lowercase, or a Dutch one with a two-digit tail, sails through
+    unmasked.
+
+    Validating mod-97 makes this the strongest detector in the whole
+    PII layer — an IBAN either checks out or it does not — so it fires
+    on its own with no context requirement.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entity="IBAN_CODE",
+            name="EgisIbanRecognizer",
+            supported_language="en",
+            patterns=[
+                Pattern(
+                    name="iban_compact",
+                    regex=_IBAN_COMPACT_RE.pattern,
+                    score=0.4,
+                ),
+                Pattern(
+                    name="iban_spaced",
+                    regex=_IBAN_SPACED_RE.pattern,
+                    score=0.4,
+                ),
+            ],
+            context=["iban", "bank", "account", "transfer", "swift", "bic"],
+        )
+
+    def validate_result(self, pattern_text: str) -> bool:
+        return _looks_like_iban(pattern_text)
+
+    def invalidate_result(self, pattern_text: str) -> bool:
+        """Drop groups that are too short to be an IBAN.
+
+        ``validate_result`` already requires mod-97, but a short run can
+        coincidentally satisfy it (1 in 97), and masking a random
+        four-character fragment as an IBAN would corrupt text. The floor
+        is the ISO 13616 minimum.
+        """
+        return len(re.sub(r"\s", "", pattern_text)) < 15
+
+
+#: A phone number that is unambiguous *by shape*: an international
+#: dialling prefix, at least ten digits, tolerant separators.
+#:
+#: The distinction matters and is the whole point of this recognizer.
+#: Presidio's ``PHONE_NUMBER`` matches any 10–11 digit run and scores it
+#: 0.4, relying on context words to lift it. That produced two failures
+#: at once:
+#:
+#: * A real number in a sentence with no context word ("Please keep
+#:   +34 623 249 797 on file") stayed at 0.4, under the 0.5 default
+#:   threshold, so it was never masked.
+#: * A number that is *not* a phone at all — a German Steuer-ID, a Polish
+#:   PESEL — also scored 0.4 as ``phone``, which then hid the correct
+#:   detector's attempt behind the wrong type.
+#:
+#: Requiring a leading ``+`` fixes both. An international prefix means
+#: the caller wrote a number they intended to be dialled internationally;
+#: no national tax identifier is written that way. ``phonenumbers`` then
+#: validates the result against the real E.164 plan, so the score can be
+#: raised honestly rather than by assumption.
+_INTL_PHONE_RE = re.compile(r"\+\d[\d\s().\-]{7,20}\d")
+
+
+class EgisPhoneRecognizer(PatternRecognizer):
+    """Internationally-formatted phone numbers, validated by ``phonenumbers``.
+
+    Deliberately narrower than Presidio's recognizer: only numbers with
+    a ``+`` prefix are matched here. National-format numbers still come
+    through Presidio's recognizer at its own (context-dependent) score,
+    so nothing is lost — this recognizer only *adds* the case Presidio
+    cannot promote on its own, and stops mislabelling tax IDs as phones.
+
+    ``phonenumbers`` ships as a dependency and holds the real numbering
+    plans, so ``is_valid_number`` rejects an arbitrary digit run that
+    happens to start with ``+``. That is what earns the score of 0.95: a
+    number that survives it is a phone, not a guess.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entity="EGIS_PHONE",
+            name="EgisPhoneRecognizer",
+            supported_language="en",
+            patterns=[
+                Pattern(
+                    name="intl_phone",
+                    regex=_INTL_PHONE_RE.pattern,
+                    score=0.4,
+                )
+            ],
+            context=["phone", "mobile", "cell", "tel", "call", "sms",
+                     "telefono", "telefone", "telefon", "téléphone",
+                     "telefoon", "whatsapp"],
+        )
+
+    def validate_result(self, pattern_text: str) -> bool:
+        return _is_valid_intl_phone(pattern_text)
+
+    def invalidate_result(self, pattern_text: str) -> bool:
+        # A run that ``phonenumbers`` cannot parse is not a phone.
+        return not _is_valid_intl_phone(pattern_text)
+
+
+def _is_valid_intl_phone(raw: str) -> bool:
+    """True when ``phonenumbers`` accepts ``raw`` as a real number.
+
+    Best-effort and never raises: if the dependency is missing or the
+    library rejects the input, the answer is ``False`` and the span is
+    dropped, which is the conservative direction for a detector that
+    would otherwise mask a 0.4-confidence guess.
+    """
+    try:
+        import phonenumbers
+    except Exception:  # noqa: BLE001 — optional at runtime
+        return False
+    try:
+        for match in phonenumbers.PhoneNumberMatcher(raw, None):
+            if phonenumbers.is_valid_number(match.number):
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+#: Passport-shaped tokens: one or two letters then six to eight digits, or
+#: nine bare digits. Deliberately broad, because passport formats differ
+#: per country and there is no public global checksum.
+#:
+#: Context is therefore the guard: this recognizer only fires when a
+#: passport keyword sits nearby, which is what separates
+#: ``PASSPORT: BFQ366605`` from a random order reference. Presidio's own
+#: recognizers could not cover it — ``US_PASSPORT`` is ``[0-9]{9}`` or
+#: ``[A-Z][0-9]{8}`` at score 0.05, and ``UK_PASSPORT`` is
+#: ``[A-Z]{2}\d{7}``; the three-letters-plus-six-digits shape that most
+#: European passports use matches neither, so the value went unlabelled and
+#: an NER guess (``NRP``) claimed the span instead.
+_PASSPORT_SHAPE_RE = re.compile(
+    r"\b(?:[A-Z]{1,3}\d{6,8}|\d{9})\b", re.IGNORECASE
+)
+
+
+class GenericPassportRecognizer(PatternRecognizer):
+    """Passport numbers matched by shape plus *required* nearby context.
+
+    Same construction as ``EuNationalIdRecognizer``: a broad regex finds
+    candidates, and a required keyword in the window decides. No checksum
+    exists for passports in general, so the keyword *is* the evidence.
+
+    ``validate_result`` alone is not enough — Presidio passes it only the
+    span text, never the sentence — so ``analyze`` is overridden to apply
+    the context window itself. Without that the recognizer fired on
+    ``Order reference BFQ366605``, which is the exact false positive it
+    exists to avoid.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entity="EGIS_PASSPORT",
+            name="EgisGenericPassportRecognizer",
+            supported_language="en",
+            patterns=[
+                Pattern(
+                    name="passport_shape",
+                    regex=_PASSPORT_SHAPE_RE.pattern,
+                    score=0.3,
+                )
+            ],
+            context=[
+                "passport", "passport number", "passport no", "travel document",
+                "passaporto", "passeport", "pasaporte", "passaporte",
+                "reisepass", "paspoort", "paszport", "pas",
+                "διαβατηριο", "护照", "パスポート", "여권",
+            ],
+        )
+
+    def validate_result(self, pattern_text: str) -> bool:
+        return _looks_like_passport(pattern_text)
+
+    def analyze(  # type: ignore[override]
+        self,
+        text: str,
+        entities: list[str],
+        nlp_artifacts: NlpArtifacts | None = None,
+    ) -> list[RecognizerResult]:
+        """Emit only spans whose window contains a passport keyword.
+
+        ``validate_result`` cannot do this: Presidio passes it the span
+        text alone, never the sentence, so a shape-only check fires on
+        ``Order reference BFQ366605``. The keyword requirement has to live
+        here, where the full text is available. Same pattern as
+        ``EuNationalIdRecognizer.analyze``.
+        """
+        if "EGIS_PASSPORT" not in entities:
+            return []
+        out: list[RecognizerResult] = []
+        for match in _PASSPORT_SHAPE_RE.finditer(text):
+            raw = match.group()
+            if not _looks_like_passport(raw):
+                continue
+            if not _window_has_context(
+                text, match.start(), match.end(), tuple(self.context or ()), window=40
+            ):
+                continue
+            out.append(
+                RecognizerResult(
+                    entity_type="EGIS_PASSPORT",
+                    start=match.start(),
+                    end=match.end(),
+                    score=0.85,
+                    analysis_explanation=AnalysisExplanation(
+                        recognizer="EgisGenericPassportRecognizer",
+                        pattern_name="passport_shape",
+                        pattern=_PASSPORT_SHAPE_RE.pattern,
+                        original_score=0.85,
+                        textual_explanation=(
+                            "Passport-shaped value with nearby passport "
+                            "context."
+                        ),
+                    ),
+                    recognition_metadata={
+                        RecognizerResult.RECOGNIZER_NAME_KEY:
+                            "EgisGenericPassportRecognizer",
+                    },
+                )
+            )
+        return out
+
+
+def _looks_like_passport(raw: str) -> bool:
+    """Reject shapes that cannot be a passport.
+
+    A passport number is 6–9 alphanumeric characters; anything outside
+    that is a different identifier. No checksum exists to do better, which
+    is why the context keyword is doing most of the work.
+    """
+    text = raw.strip()
+    if not (6 <= len(text) <= 9):
+        return False
+    # At least one digit: a passport number always has digits.
+    return any(ch.isdigit() for ch in text)
+
+
 class SpanishNifRecognizer(PatternRecognizer):
     """Spanish DNI / NIF / NIE with mod-23 control-letter validation.
 
@@ -563,14 +922,40 @@ class SpanishNifRecognizer(PatternRecognizer):
 
 @dataclass(frozen=True)
 class _EuIdSpec:
-    """One European identifier: how to find it and how to trust it."""
+    """One European identifier: how to find it and how to trust it.
+
+    ``require_context`` is three-valued on purpose:
+
+    ``False``
+        Strong enough to fire alone — a mod-97 or two-digit mod-11 check
+        rejects ~99% of random candidates, so the checksum *is* the
+        evidence.
+    ``True``
+        Weak checksum; only fires next to a scheme keyword.
+    ``"weak"``
+        Weak checksum, but the value is still emitted at a **low score**
+        when no context is present, so a downstream risk threshold can
+        decide instead of the detector silently dropping it. This is the
+        fix for F9: a German Steuer-ID in an English-language ticket has
+        no German keyword near it, and the old behaviour was to emit
+        nothing at all.
+
+        The low score is what keeps this honest. ``score`` above is the
+        context-backed confidence (0.9); the context-free confidence is
+        ``weak_score``, set low enough that a single bare candidate does
+        not clear the default 0.5 risk bar on its own. It contributes to
+        risk only when something else corroborates it — a second
+        identifier, or a name nearby — which is exactly the case where
+        masking is the right call.
+    """
 
     entity: str
     regex: re.Pattern[str]
     validator: Callable[[str], bool] | None
     context: tuple[str, ...]
-    require_context: bool
+    require_context: bool | str
     score: float
+    weak_score: float = 0.0
 
 
 # Keywords are matched case-insensitively as substrings within a
@@ -637,8 +1022,13 @@ _EU_ID_SPECS: tuple[_EuIdSpec, ...] = (
             "steuer", "steueridentifikationsnummer", "tax id",
             "tax identification", "idnr", "german",
         ),
-        require_context=True,
+        require_context="weak",
         score=0.9,
+        # The ISO 7064 check accepts ~9% of random 11-digit runs, which
+        # is far too weak to act on alone without drowning the operator
+        # in false positives. Emitted at a score below the default bar
+        # so it only matters when a second signal corroborates it.
+        weak_score=0.35,
     ),
     # ── Netherlands ────────────────────────────────────────────────
     _EuIdSpec(
@@ -679,8 +1069,12 @@ _EU_ID_SPECS: tuple[_EuIdSpec, ...] = (
         regex=re.compile(r"\b\d{11}\b"),
         validator=_pii_eu.is_valid_polish_pesel,
         context=("pesel", "polish", "poland"),
-        require_context=True,
+        require_context="weak",
         score=0.9,
+        # PESEL's weighted checksum is stronger than DE's (~2% of random
+        # runs) but the value is structurally close to a phone number, so
+        # it still needs corroboration before it should be masked alone.
+        weak_score=0.4,
     ),
     _EuIdSpec(
         entity="EGIS_PL_NIP",
@@ -786,6 +1180,39 @@ _EU_ID_SPECS: tuple[_EuIdSpec, ...] = (
 EU_ID_ENTITIES: tuple[str, ...] = tuple(spec.entity for spec in _EU_ID_SPECS)
 
 
+def _looks_like_iban(raw: str) -> bool:
+    """ISO 13616 mod-97 validation over a whitespace-tolerated IBAN.
+
+    Kept here rather than in ``_pii_eu`` (which holds the national-ID
+    checksums) because an IBAN is not a national identifier — it is a
+    bank-account format shared by 80+ countries — and because the
+    sanitizer already has its own copy. Both call the same arithmetic;
+    keeping the two entry points side by side is what lets a reviewer
+    confirm they agree.
+
+    Returns ``False`` rather than raising for anything malformed, so a
+    recognizer over a wild input stream cannot throw.
+    """
+    clean = re.sub(r"\s", "", raw).upper()
+    if not (15 <= len(clean) <= 34):
+        return False
+    if not clean[:2].isalpha() or not clean[2:4].isdigit():
+        return False
+    rearranged = clean[4:] + clean[:4]
+    numeric = []
+    for ch in rearranged:
+        if ch.isdigit():
+            numeric.append(ch)
+        elif ch.isalpha():
+            numeric.append(str(ord(ch) - 55))
+        else:
+            return False
+    try:
+        return int("".join(numeric)) % 97 == 1
+    except ValueError:
+        return False
+
+
 def _window_has_context(
     text: str, start: int, end: int, keywords: tuple[str, ...], window: int = 60
 ) -> bool:
@@ -832,21 +1259,30 @@ class EuNationalIdRecognizer(EntityRecognizer):
                 raw = match.group()
                 if spec.validator is not None and not spec.validator(raw):
                     continue
-                if spec.require_context and not _window_has_context(
+                has_context = _window_has_context(
                     text, match.start(), match.end(), spec.context
-                ):
+                )
+                if spec.require_context is True and not has_context:
+                    continue
+                score = spec.score
+                if spec.require_context == "weak" and not has_context:
+                    # No keyword nearby. Emit at the weak score rather
+                    # than dropping the candidate: the risk aggregator
+                    # decides, not the detector. See ``_EuIdSpec``.
+                    score = spec.weak_score
+                if spec.weak_score and spec.require_context == "weak" and score == 0.0:
                     continue
                 results.append(
                     RecognizerResult(
                         entity_type=spec.entity,
                         start=match.start(),
                         end=match.end(),
-                        score=spec.score,
+                        score=score,
                         analysis_explanation=AnalysisExplanation(
                             recognizer="EgisEuNationalIdRecognizer",
                             pattern_name=spec.entity,
                             pattern=spec.regex.pattern,
-                            original_score=spec.score,
+                            original_score=score,
                             textual_explanation=(
                                 "Matches the national format"
                                 + (
@@ -856,8 +1292,13 @@ class EuNationalIdRecognizer(EntityRecognizer):
                                 )
                                 + (
                                     " with supporting context"
-                                    if spec.require_context
-                                    else ""
+                                    if has_context
+                                    else (
+                                        " (no nearby context — emitted at "
+                                        "reduced confidence)"
+                                        if spec.require_context == "weak"
+                                        else ""
+                                    )
                                 )
                                 + "."
                             ),
@@ -890,6 +1331,9 @@ def register_custom_recognizers(registry) -> None:  # type: ignore[no-untyped-de
         WordFormDigitsRecognizer(),
         MastercardRangeRecognizer(),
         SpanishNifRecognizer(),
+        GenericPassportRecognizer(),
+        EgisIbanRecognizer(),
+        EgisPhoneRecognizer(),
         EuNationalIdRecognizer(),
     )
     for rec in custom_recognizers:

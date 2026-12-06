@@ -1,6 +1,6 @@
 """SDK-side call-shape detection for Smart Model Routing.
 
-``inspect_payload`` reads three facts off the outgoing payload that
+``inspect_payload`` reads four facts off the outgoing payload that
 the prompt preview can't carry, and each one guards against a routed
 call that would *fail* rather than merely cost more:
 
@@ -8,6 +8,8 @@ call that would *fail* rather than merely cost more:
 * max out — a target with a lower ceiling truncates or 400s.
 * caching — a swap cold-starts the cache, so the "cheaper" model can
   bill more than the one the caller asked for.
+* reasoning off — a few models reject an explicit "no reasoning"
+  flag, so the target must accept it.
 
 The payloads below are the real shapes the OpenAI and Anthropic
 patches build, plus the malformed ones a user's own code can produce.
@@ -156,6 +158,57 @@ class TestPromptCaching:
     def test_uncached_call_is_routable(self) -> None:
         payload = {"messages": [{"role": "user", "content": "hi"}]}
         assert not inspect_payload(payload).uses_prompt_caching
+
+
+class TestReasoningOff:
+    """A payload that explicitly turns reasoning off must not be routed
+    onto a model that rejects the flag — that would 400 a working call.
+    Detection is best-effort and must never raise on the hot path."""
+
+    def test_openai_reasoning_effort_none(self) -> None:
+        assert inspect_payload({"reasoning_effort": "none"}).disables_reasoning
+
+    def test_responses_api_nested_effort(self) -> None:
+        payload = {"reasoning": {"effort": "none"}}
+        assert inspect_payload(payload).disables_reasoning
+
+    def test_anthropic_thinking_disabled(self) -> None:
+        payload = {"thinking": {"type": "disabled"}}
+        assert inspect_payload(payload).disables_reasoning
+
+    def test_case_insensitive(self) -> None:
+        assert inspect_payload(
+            {"reasoning_effort": " NONE "}
+        ).disables_reasoning
+
+    def test_enabled_thinking_is_not_off(self) -> None:
+        assert not inspect_payload(
+            {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+        ).disables_reasoning
+
+    def test_minimal_effort_still_reasons(self) -> None:
+        """``minimal`` spends reasoning tokens on every vendor that
+        accepts it, so treating it as "off" would over-restrict."""
+        assert not inspect_payload(
+            {"reasoning_effort": "minimal"}
+        ).disables_reasoning
+
+    def test_high_effort_is_not_off(self) -> None:
+        assert not inspect_payload({"reasoning_effort": "high"}).disables_reasoning
+
+    def test_absent_is_unspecified(self) -> None:
+        assert not inspect_payload({}).disables_reasoning
+
+    def test_junk_does_not_raise(self) -> None:
+        for junk in (
+            {"reasoning_effort": 7},
+            {"reasoning_effort": None},
+            {"reasoning": "none"},
+            {"reasoning": [1]},
+            {"thinking": "disabled"},
+            {"thinking": {"type": 5}},
+        ):
+            assert inspect_payload(junk).disables_reasoning is False, junk
 
 
 def test_realistic_anthropic_agent_turn() -> None:
