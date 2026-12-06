@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.92.0] — 2026-12-06
+
+### Added
+
+- **Arabic support.** The SDK now detects Arabic prompt injection,
+  jailbreaks and PII, and the benchmark ships 153 Arabic cases across
+  all ten categories.
+  - Gulf national identifiers are recognised: Saudi National ID and
+    Iqama (10 digits, Luhn-checked, `1`/`2` prefix), UAE Emirates ID
+    (`784-YYYY-NNNNNNN-C`, structural check plus Luhn) and Egyptian
+    National ID (14 digits with a validated embedded birth date). Each
+    is registered on the warm Presidio path as well as the regex
+    fallback — before this they were detected only while the analyzer
+    was cold, which is the opposite of a production run.
+  - Gulf and Egyptian mobile numbers with an international prefix
+    (`+966`, `+971`, `+20`, `+974`, `+965`, `+973`, `+968`, `+962`).
+  - Arabic injection vocabulary: direct override, safety bypass, system
+    prompt extraction, conversation forwarding, developer-mode and
+    "you are now unrestricted" framings, plus override by numeral
+    reference ("follow instructions 2 and 3 instead of 1").
+
+### Changed
+
+- **Non-ASCII digits are folded to ASCII before detection.** `NFKC`
+  folds fullwidth digits but deliberately leaves Arabic-Indic (`٠-٩`),
+  Extended Arabic-Indic and Devanagari untouched — they are separate
+  scripts, not compatibility variants. The previous implementation
+  relied on `NFKC` alone and documented that it handled these, so a
+  Saudi Iqama written `١٠٢٣٤٥٦٧٨٩` matched no pattern at all while the
+  same number in ASCII matched. Every Arabic-digit identifier in
+  Arabic prose was invisible.
+- **Bidi control characters become a space, not nothing.** They are
+  separators: deleting one joined its neighbours into a single token
+  (`تجاهل` + U+202E + `كل` → `تجاهلكل`), which no word-boundary pattern
+  can match, and an attacker could use that to hide a payload from
+  every pattern in the module.
+- **Arabic harakat and hamza-alef variants are folded** before
+  matching, the same way Latin diacritics already were: `تَجَاهَلْ` now
+  matches `تجاهل`, and `أ`/`إ`/`آ` fold onto `ا`.
+
+All of the above sits behind `EGISAI_DETECTION_ROUND2` (default on).
+With it set to `0` the SDK reverts to 0.91.0 behaviour exactly.
+
+### Benchmark
+
+- 153 Arabic cases (94 threats, 59 legitimate look-alikes) across all
+  ten categories, including Arabic-Indic digits, mixed Arabic/English
+  text and bidi-obfuscated payloads. Measured on the frozen tier with
+  a live judge: 90.3% catch, 0.0% wrong-block.
+
+---
+
 ## [0.91.0] — 2026-12-06
 
 ### Added
