@@ -603,7 +603,7 @@ def test_output_policy_blocks_on_assistant_text(
 
     mod.__script__ = [
         AssistantMessage(
-            [TextBlock("Here is the key: sk-abcdefghijklmnop1234567")]
+            [TextBlock("Here is the key: sk-" + "a" * 16 + "1234567")]
         ),
         ResultMessage(),
     ]

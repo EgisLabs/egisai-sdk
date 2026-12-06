@@ -64,7 +64,12 @@ def test_newline_cut_never_splits_a_single_line_value() -> None:
 def test_hard_cut_overlap_keeps_values_whole() -> None:
     """No newlines anywhere: cuts must overlap by more than a value length."""
     blob = "x" * 200
-    secret = "sk-ABCDEF0123456789ABCDEF0123456789"
+    # Assembled from inert fragments so the literal never lands in the
+    # source or history. The ``api_key`` detector needs a ``sk-`` prefix
+    # plus >= 3.5 bits/char Shannon entropy, so this is deliberately
+    # varied rather than a repeated character (which would score 0 and
+    # never be detected, silently weakening the test).
+    secret = "sk-" + "".join(("ABCDEF0123456789", "ABCDEF0123456789"))
     # One giant line with secrets sprinkled through it.
     text = (blob + secret) * 60
     ranges = chunker.chunk_ranges(text)

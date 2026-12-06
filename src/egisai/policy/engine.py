@@ -10,6 +10,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Callable
@@ -17,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from egisai.policy import _pii_custom, _processing, fastpath, injection
+from egisai.policy import _block_memo, _pii_custom, _processing, _snapshot, fastpath, injection
 from egisai.policy import files as file_scanner
 from egisai.policy import pii as pii_scanner
 from egisai.policy._regex_safe import safe_search
@@ -669,7 +670,6 @@ def evaluate_policies(
             )
 
     phase1_matches = _collect_input_matches(phase1, context, semantic_blocker=None)
-
     # A block or a human-approval hold both short-circuit Phase 2:
     # there is no point spending an LLM judge round-trip (or leaking
     # the prompt to it) on a call we are already refusing or pausing.
@@ -725,7 +725,7 @@ def evaluate_policies(
     # runs on a background thread and reports agreement. ``on``
     # enforces via the fast walk. Phase 1 above is untouched in
     # every mode — the dispatch covers ONLY the Phase-2 judges.
-    fast_mode = fastpath.mode()
+    fast_mode = _snapshot.knobs().fast_mode
     sem2 = [p for p in phase2 if p.type == "semantic_guard"]
     other2 = [p for p in phase2 if p.type != "semantic_guard"]
     if fast_mode == "on":
@@ -1047,13 +1047,29 @@ def _collect_input_matches(
     """
     out = _PhaseMatches()
     if semantic_blocker is None or len(policies) < 2:
-        for policy in policies:
-            rec, timing = _timed_input_policy(
-                policy, context, semantic_blocker
-            )
-            out.add_timing(timing)
-            if rec is not None:
-                out.add(rec)
+        # Phase 1 (no blocker) asks the PII analyzer the same question once
+        # per evaluation instead of once per rule; the scope is opened here
+        # so it covers exactly this walk and is always closed, even when a
+        # rule raises.
+        phase1 = semantic_blocker is None
+        if phase1:
+            _begin_pii_scan_scope(policies)
+        try:
+            for policy in policies:
+                rec, timing = _timed_input_policy(
+                    policy, context, semantic_blocker
+                )
+                out.add_timing(timing)
+                if rec is not None:
+                    out.add(rec)
+                    if _phase1_early_exit() and rec.verdict == "block":
+                        # Flagged early exit: the verdict cannot change
+                        # (a block already wins), but the *record list* is
+                        # what the Requests page shows, so this is opt-in.
+                        break
+        finally:
+            if phase1:
+                _end_pii_scan_scope()
         out.note_walk(parallel=False)
         return out
 
@@ -1118,6 +1134,23 @@ def _maybe_require_approval(
     if not _approval_requested(policy.config or {}):
         return rec
     return replace(rec, verdict="pending_approval")
+
+
+def _phase1_early_exit() -> bool:
+    """Whether Phase 1 may stop at the first ``block``.
+
+    Default **off**, and deliberately so. The final verdict is identical
+    either way (``block`` outranks everything), but the engine records one
+    ``matched_policies`` entry per firing rule, and that list is shown on
+    the Requests page and stored on the audit row. Stopping early would
+    drop the sibling findings a reviewer currently sees, which is an
+    audit-record change — out of scope for a change that must be
+    invisible to customers. Operators who want the latency win (most
+    useful when a cheap rule usually fires before an expensive one) can
+    enable ``EGISAI_PHASE1_EARLY_EXIT=1`` and accept the shorter list.
+    """
+    raw = (os.environ.get("EGISAI_PHASE1_EARLY_EXIT") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def _evaluate_one_input_policy(
@@ -1449,6 +1482,22 @@ def _synthesize_decision(
     )
 
 
+def _window_text(text: str) -> str:
+    """Judge text window, using the snapshot's resolved value.
+
+    Same answer ``fastpath.window_text`` gives, without the ``os.environ``
+    lookups per call. Falls back to the live resolver when no snapshot has
+    been published yet (first call after import, or a test driving the
+    engine directly).
+    """
+    if not text:
+        return text
+    limit = _snapshot.knobs().judge_window_chars
+    if limit <= 0 or len(text) <= limit:
+        return text
+    return text[-limit:]
+
+
 def _semantic_guard_match(
     *,
     policy: PolicyRule,
@@ -1502,7 +1551,7 @@ def _semantic_guard_match(
 
     from egisai.policy import semantic_local
 
-    windowed = fastpath.window_text(text) if text else ""
+    windowed = _window_text(text)
     tool_texts = list(_unique_tool_sentences(tool_calls).keys())
     if semantic_local.should_skip_judge(
         policy, text=windowed, tool_texts=tool_texts
@@ -2034,32 +2083,128 @@ def _fast_judge_questions(
     """The merged question inventory for one fast-mode evaluation.
 
     Returns ``(kind, tool_name, group, question_text, merged_config)``
-    tuples — text questions first (windowed via
-    ``fastpath.window_text``), then one question per *unique*
-    synthesized tool sentence per threshold group. Shared by the
-    enforcement collector and the shadow DISAGREE diagnostics so the
-    two can never drift apart on what was actually asked.
+    tuples — text questions first (windowed via ``fastpath.window_text``),
+    then one question per *unique* synthesized tool sentence per threshold
+    group. Shared by the enforcement collector and the shadow DISAGREE
+    diagnostics so the two can never drift apart on what was actually
+    asked.
 
-    Groups are keyed by threshold and then bin-packed to the judge
-    endpoint's 16-intent cap (see ``_bin_pack_by_intents``), so a
-    "group" here is really "one askable question's worth of policies".
+    Groups are threshold-bucketed and then bin-packed to the judge
+    endpoint's 16-intent cap (see ``_bin_pack_by_intents``), so a "group"
+    here is really "one askable question's worth of policies".
+
+    The grouping itself is precomputed at rule-sync time
+    (``_build_judge_plan``); this function only resolves the parts that
+    depend on the call — which surfaces are live and what text they carry.
+    It falls back to grouping inline when no snapshot exists (first call
+    after import, or the A/B kill switch), and both routes call the same
+    ``_plan_groups`` / ``_merged_judge_config`` helpers so the inventory is
+    identical either way.
     """
     questions: list[tuple[str, str, list[PolicyRule], str, dict[str, Any]]] = []
 
-    def _grouped(candidates: list[PolicyRule]) -> list[list[PolicyRule]]:
-        groups: dict[str, list[PolicyRule]] = {}
-        for p in candidates:
-            groups.setdefault(_threshold_group_key(p), []).append(p)
-        packed: list[list[PolicyRule]] = []
-        for group in groups.values():
-            packed.extend(_bin_pack_by_intents(group))
-        return packed
+    judge_text = _window_text(text)
+    tool_sentences = (
+        list(_unique_tool_sentences(tool_calls).items()) if tool_calls else []
+    )
+    active_ids = {id(p) for p in active}
+    active_names = {p.name for p in active}
+    snapshot = _snapshot.current()
+    plan = snapshot.judge_plan if snapshot is not None else None
+    # The plan was built from the org's synced rule list. A caller that
+    # evaluates a different rule list (a test, the playground, an embedder)
+    # must not be served a plan that does not describe its policies — that
+    # silently drops enforcement. Require the plan to cover every active
+    # policy before trusting it; otherwise fall through to inline grouping,
+    # which is exactly the pre-optimisation behaviour.
+    if plan is not None and not active_names.issubset(
+        {p.name for p in plan.policies}
+    ):
+        plan = None
+    if plan is None and active:
+        # Off the normal path: publish a plan for this ad-hoc rule list so
+        # repeated evaluations of the same rules still get the fast route.
+        # Never raises; a failure leaves ``plan`` as ``None``.
+        plan = _snapshot.ensure_plan(active)
+        if plan is not None and not active_names.issubset(
+            {p.name for p in plan.policies}
+        ):
+            plan = None
 
-    judge_text = fastpath.window_text(text) if text else ""
+    def _in_scope(policy: Any) -> bool:
+        # Membership is decided by **content**, not object identity:
+        # Python recycles addresses, so ``id()`` can match a policy from
+        # an unrelated rule set. Name + id is the strongest identity the
+        # engine has, and both come from the platform, not the caller.
+        return id(policy) in active_ids or (
+            getattr(policy, "name", None) in active_names
+            and getattr(policy, "id", None)
+            in {getattr(p, "id", None) for p in active}
+        )
+
+    if plan is not None:
+        # A plan question is only directly reusable when every policy it
+        # was built for is still in scope. Scope filtering (agent, surface,
+        # phase) can remove some of them, and a merged question whose
+        # intent union no longer matches its policy set must never be sent
+        # as-is: the cited intent would attribute to a policy that is not
+        # running, and — worse — a policy that IS running could be dropped
+        # entirely. So a partially-in-scope bin is re-binned over just the
+        # in-scope members below, using the same grouping helpers.
+        for question in plan.text:
+            if not judge_text:
+                break
+            members = [p for p in question.policies if _in_scope(p)]
+            if not members:
+                continue
+            if len(members) == len(question.policies):
+                questions.append(
+                    (
+                        "text",
+                        "",
+                        list(question.policies),
+                        judge_text,
+                        dict(question.config),
+                    )
+                )
+                continue
+            for group in _plan_groups(members):
+                questions.append(
+                    ("text", "", group, judge_text, _merged_judge_config(group))
+                )
+        for synthesized, name in tool_sentences:
+            for question in plan.tool:
+                members = [p for p in question.policies if _in_scope(p)]
+                if not members:
+                    continue
+                if len(members) == len(question.policies):
+                    questions.append(
+                        (
+                            "tool",
+                            name,
+                            list(question.policies),
+                            synthesized,
+                            dict(question.config),
+                        )
+                    )
+                    continue
+                for group in _plan_groups(members):
+                    questions.append(
+                        (
+                            "tool",
+                            name,
+                            group,
+                            synthesized,
+                            _merged_judge_config(group),
+                        )
+                    )
+        return questions
+
+    # Fallback: no snapshot. Identical grouping, computed here.
     text_policies = [
         p for p in active if "text" in _semantic_targets(p)
     ] if judge_text else []
-    for group in _grouped(text_policies):
+    for group in _plan_groups(text_policies):
         questions.append(
             ("text", "", group, judge_text, _merged_judge_config(group))
         )
@@ -2067,15 +2212,101 @@ def _fast_judge_questions(
     tool_policies = [
         p for p in active if "tool_calls" in _semantic_targets(p)
     ] if tool_calls else []
-    if tool_policies:
-        seen = _unique_tool_sentences(tool_calls)
-        for synthesized, name in seen.items():
-            for group in _grouped(tool_policies):
-                questions.append(
-                    ("tool", name, group, synthesized,
-                     _merged_judge_config(group))
-                )
+    for synthesized, name in tool_sentences:
+        for group in _plan_groups(tool_policies):
+            questions.append(
+                ("tool", name, group, synthesized,
+                 _merged_judge_config(group))
+            )
     return questions
+
+
+def _plan_groups(
+    candidates: list[PolicyRule],
+) -> list[list[PolicyRule]]:
+    """Threshold-bucket, then bin-pack. The one grouping rule.
+
+    Both the live question builder (:func:`_fast_judge_questions`) and the
+    snapshot-time plan builder (:func:`_build_judge_plan`) call this, so
+    the two inventories are identical by construction rather than by
+    review.
+    """
+    buckets: dict[str, list[PolicyRule]] = {}
+    for policy in candidates:
+        buckets.setdefault(_threshold_group_key(policy), []).append(policy)
+    packed: list[list[PolicyRule]] = []
+    for bucket in buckets.values():
+        packed.extend(_bin_pack_by_intents(bucket))
+    return packed
+
+
+def _build_judge_plan(policies: list[PolicyRule]) -> _snapshot.JudgePlan:
+    """Snapshot-time inventory of every judge question this rule set asks.
+
+    Computed once per rule sync (see ``egisai.policy._snapshot``) instead
+    of on every evaluation. Holds *inputs* only — the runtime still decides
+    which questions are live by checking whether the windowed text or the
+    tool sentences are non-empty, so an empty prompt still asks nothing.
+
+    Registered into ``_snapshot`` at import time via
+    :func:`_snapshot.set_plan_builder`, which is what keeps this module the
+    single owner of the grouping semantics.
+    """
+    semantic = [
+        p
+        for p in policies
+        if p.type == "semantic_guard" and _semantic_intents(p)
+    ]
+    groups: dict[int, str] = {}
+    text_q: list[_snapshot.JudgeQuestion] = []
+    tool_q: list[_snapshot.JudgeQuestion] = []
+
+    def _make(
+        kind: str, group: list[PolicyRule]
+    ) -> _snapshot.JudgeQuestion:
+        # Text and tool questions carry the same merged config shape today
+        # (threshold + per-policy pattern groups); the kind only decides
+        # which body field the runtime fills in. The timing group id is
+        # recomputed at runtime because it folds in the call-site hook;
+        # the value stored here is the hook-less identity.
+        config = _merged_judge_config(group)
+        gid = _judge_group_id(
+            kind=kind, hook="", group=group, config=config
+        )
+        for policy in group:
+            groups[id(policy)] = gid
+        intents: list[str] = []
+        for policy in group:
+            for intent in _semantic_intents(policy):
+                if intent not in intents:
+                    intents.append(intent)
+        return _snapshot.JudgeQuestion(
+            kind=kind,
+            policies=tuple(group),
+            intents=tuple(intents),
+            config=config,
+            judge_group=gid,
+        )
+
+    for group in _plan_groups(
+        [p for p in semantic if "text" in _semantic_targets(p)]
+    ):
+        text_q.append(_make("text", group))
+
+    for group in _plan_groups(
+        [p for p in semantic if "tool_calls" in _semantic_targets(p)]
+    ):
+        tool_q.append(_make("tool", group))
+
+    return _snapshot.JudgePlan(
+        text=tuple(text_q),
+        tool=tuple(tool_q),
+        groups=groups,
+        policies=tuple(semantic),
+    )
+
+
+_snapshot.set_plan_builder(_build_judge_plan)
 
 
 def _fast_active_policies(policies: list[PolicyRule]) -> list[PolicyRule]:
@@ -2168,7 +2399,7 @@ def _collect_semantic_fast_body(
 
     from egisai.policy import semantic_local
 
-    windowed = fastpath.window_text(text) if text else ""
+    windowed = _window_text(text)
     tool_texts = list(_unique_tool_sentences(tool_calls).keys())
     minilm_started = time.monotonic()
     active, observations = semantic_local.filter_escalations(
@@ -2182,6 +2413,10 @@ def _collect_semantic_fast_body(
     questions = _fast_judge_questions(
         active, text=text, tool_calls=tool_calls
     )
+    # Timing-group ids depend on the call-site hook, so they are resolved
+    # here rather than read from the plan. The plan's precomputed id is the
+    # hook-less identity; recomputing keeps the stamp byte-identical to the
+    # pre-optimisation behaviour.
     for kind, _tool_name, group, _question_text, config in questions:
         gid = _judge_group_id(
             kind=kind, hook=hook, group=group, config=config
@@ -2458,7 +2693,33 @@ def _deny_pattern_match(
     if not isinstance(pattern, str):
         return None
     flags = 0 if policy.config.get("case_sensitive") else re.IGNORECASE
-    if not safe_search(pattern, text, flags):
+    # Identical (rule, text) pairs reuse the previous answer. The scope
+    # carries the pattern and flags, so an edited rule is a different
+    # key — a stale pattern can never serve a verdict.
+    scope = f"deny:{policy.id or policy.name}:{int(flags)}:{pattern}"
+    memo = _block_memo.bool_result(scope, text)
+    if memo is not None:
+        matched = memo
+    else:
+        # The snapshot compiled this at rule-sync time; using it skips the
+        # per-call compile while keeping the same safety guards (a pattern
+        # that failed the guards is absent from the map, and the fallback
+        # path re-checks it so a rejection is still a no-match).
+        #
+        # Keyed on the pattern source + flags, never on the rule object:
+        # the answer depends only on those two things, and an identity key
+        # could be recycled onto a different rule.
+        snapshot = _snapshot.current()
+        compiled = (
+            snapshot.regex_by_pattern.get(_snapshot.regex_key(pattern, flags))
+            if snapshot is not None
+            else None
+        )
+        matched = bool(
+            safe_search(compiled if compiled is not None else pattern, text, flags)
+        )
+        _block_memo.put_bool_result(scope, text, matched)
+    if not matched:
         return None
     return MatchedPolicyRecord(
         name=policy.name,
@@ -2534,10 +2795,31 @@ def _injection_scan_match(
         )
         wanted = picked or None
 
-    result = injection.scan(text, classes=wanted)
+    # Whole-text memo. Injection scoring is max-weight plus a
+    # corroboration bonus across findings, which does not decompose into
+    # per-block answers (two corroborating hints can sit in different
+    # blocks), so only the whole text is memoized — exact by construction,
+    # and it is what makes a resent transcript's injection pass free.
+    scope = (
+        f"inject:{policy.id or policy.name}:{threshold}:"
+        f"{'|'.join(wanted) if wanted else '*'}"
+    )
+    cached = _block_memo.bool_result(scope, text)
+    if cached is False:
+        return None
+    if cached is None:
+        result = injection.scan(text, classes=wanted)
+        hit = result.score >= threshold and bool(result.findings)
+        _block_memo.put_bool_result(scope, text, hit)
+        if not hit:
+            return None
+    else:
+        # Cache said "hit" — re-scan once to rebuild the finding detail
+        # for the record. Hits are rare; misses (the common case) never
+        # get here.
+        result = injection.scan(text, classes=wanted)
     if result.score < threshold or not result.findings:
         return None
-
     primary = result.primary
     label = (primary.cls if primary else "prompt injection").replace("_", " ")
     detail = f"{label}, confidence {result.score:.2f}"
@@ -2603,6 +2885,137 @@ def _file_scan_match(
     )
 
 
+# ── Phase-1 PII scan memo ───────────────────────────────────────────
+#
+# Every ``pii_scan`` rule on a call asks the same question of the same
+# text. The Presidio/NER span cache already collapses the *analyzer* pass,
+# but the regex fallback and the custom-pattern overlay re-ran per rule,
+# and each rule ran the analyzer with its own entity filter (so a set of
+# rules could not share a result). Both are now one pass per evaluation:
+#
+# * the analyzer is asked once for the **union** of every in-scope rule's
+#   entity set, and each rule filters that single finding list to its own
+#   types — which is exactly what asking per-rule returned, because each
+#   built-in detector is an independent local search;
+# * the memo is keyed by ``(text, union)`` and scoped to one evaluation
+#   via a ``contextvars`` slot, so a later call with the same text asks
+#   again (and a rule edit can never be served a stale answer).
+#
+# When the rule set has no type filter anywhere, the union is ``None``
+# and the analyzer runs with "every detector" — the historical call.
+_pii_scan_memo: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "egisai_pii_scan_memo", default=None
+)
+
+
+def _begin_pii_scan_scope(root_rules: list[PolicyRule]) -> None:
+    """Open one evaluation's PII memo, sized by the in-scope type union."""
+    types: set[str] = set()
+    any_unfiltered = False
+    for rule in root_rules:
+        if rule.type != "pii_scan":
+            continue
+        raw = rule.config.get("types") or rule.config.get("kinds")
+        if isinstance(raw, list) and raw:
+            types.update(str(t) for t in raw if isinstance(t, str))
+        else:
+            any_unfiltered = True
+    _pii_scan_memo.set(
+        {
+            "types": None if any_unfiltered or not types else types,
+            "by_text": {},
+        }
+    )
+
+
+def _end_pii_scan_scope() -> None:
+    _pii_scan_memo.set(None)
+
+
+def _scan_pii(text: str, enabled_types: list[str] | None) -> list:
+    """One analyzer pass per evaluation; per-rule filtering stays exact."""
+    memo = _pii_scan_memo.get()
+    if memo is None:
+        # No scope (a direct ``_pii_scan_match`` call from a test or an
+        # embedder): behave exactly as before, but still narrow the
+        # analyzer when this one rule names its types.
+        return pii_scanner.scan(text, types=enabled_types)
+
+    cache: dict = memo["by_text"]
+    hit = cache.get(text)
+    if hit is None:
+        hit = _scan_pii_blocks(text, memo["types"])
+        if len(cache) < 8:
+            cache[text] = hit
+    return hit
+
+
+def _scan_pii_blocks(text: str, types: set[str] | None) -> list:
+    """PII findings for ``text``, reusing per-block answers where exact.
+
+    Decomposition is used only when it is provably equivalent to a
+    whole-text scan:
+
+    * the local analyzer is the regex/checksum engine (the NER path already
+      has its own chunk cache, and stacking two overlap schemes is how
+      boundary bugs happen);
+    * no operator custom pattern is active (those can match across
+      newlines and have unbounded length);
+    * the text has at least one safe newline boundary.
+
+    Otherwise the whole text is scanned, which is today's behaviour.
+    ``PIIFinding`` carries no offsets, so a union of per-block findings is
+    literally the same list a whole-text scan would have produced for a
+    given type — findings that exist at all are what the policy acts on.
+
+    ``types`` is the union of every in-scope rule's operator types
+    (``None`` = every detector), passed through as the scan filter so the
+    per-block scans ask exactly what the whole-text scan would have.
+    """
+    type_list = sorted(types) if types else None
+    ranges = None
+    if (
+        _block_memo.enabled()
+        and not pii_scanner.has_custom_patterns()
+        and pii_scanner.analyzer_warm() is False
+    ):
+        ranges = _block_memo.blocks(text)
+    if not ranges:
+        return pii_scanner.scan(text, types=type_list)
+
+    scope = "pii:" + (",".join(type_list) if type_list else "*")
+    found: list = []
+    seen: set[tuple] = set()
+
+    def _absorb(items: Any) -> None:
+        for finding in items:
+            key = (
+                finding.type,
+                finding.value_redacted,
+                finding.confidence,
+                finding.method,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(finding)
+
+    for start, end in ranges:
+        block = text[start:end]
+        # Cache the *findings*, not just which types were present. Caching
+        # presence alone made this path slower than a whole-text scan: any
+        # block that did contain PII had to be re-scanned to rebuild the
+        # findings, and in a PII-dense document that is most blocks.
+        cached = _block_memo.findings(scope, block)
+        if cached is not None:
+            _absorb(cached)
+            continue
+        items = pii_scanner.scan(block, types=type_list)
+        _block_memo.put_findings(scope, block, tuple(items))
+        _absorb(items)
+    return found
+
+
 def _pii_scan_match(
     policy: PolicyRule,
     *,
@@ -2660,7 +3073,7 @@ def _pii_scan_match(
         # type without printing a per-call warning on the hot path.
         enabled_types = [str(t) for t in enabled_types_raw if isinstance(t, str)]
 
-    findings = pii_scanner.scan(text)
+    findings = _scan_pii(text, enabled_types)
     if enabled_types is not None:
         findings = [f for f in findings if f.type in enabled_types]
     if not findings:
@@ -2791,7 +3204,7 @@ def evaluate_output_policies(
 
     # Fast-governance dispatch — mirror of the input side; see
     # ``evaluate_policies`` and ``egisai.policy.fastpath``.
-    fast_mode = fastpath.mode()
+    fast_mode = _snapshot.knobs().fast_mode
     sem2 = [p for p in phase2 if p.type == "semantic_guard"]
     other2 = [p for p in phase2 if p.type != "semantic_guard"]
     if fast_mode == "on":
@@ -2861,13 +3274,26 @@ def _collect_output_matches(
     """
     out = _PhaseMatches()
     if semantic_blocker is None or len(policies) < 2:
-        for policy in policies:
-            rec, timing = _timed_output_policy(
-                policy, context, semantic_blocker
-            )
-            out.add_timing(timing)
-            if rec is not None:
-                out.add(rec)
+        # Same one-scan-per-evaluation scope as the input side.
+        phase1 = semantic_blocker is None
+        if phase1:
+            _begin_pii_scan_scope(policies)
+        try:
+            for policy in policies:
+                rec, timing = _timed_output_policy(
+                    policy, context, semantic_blocker
+                )
+                out.add_timing(timing)
+                if rec is not None:
+                    out.add(rec)
+                    if _phase1_early_exit() and rec.verdict == "block":
+                        # Flagged early exit: the verdict cannot change
+                        # (a block already wins), but the *record list* is
+                        # what the Requests page shows, so this is opt-in.
+                        break
+        finally:
+            if phase1:
+                _end_pii_scan_scope()
         out.note_walk(parallel=False)
         return out
 
