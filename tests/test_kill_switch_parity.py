@@ -28,8 +28,18 @@ import os
 from pathlib import Path
 
 import pytest
+from conftest import skip_without_corpus
 
 from egisai.policy import _block_memo, _singleflight, _snapshot
+
+#: The baseline is a replay of ``conformance/``, which lives in the
+#: monorepo and is deliberately absent from the PyPI mirror. Without it
+#: ``_run_corpus()`` returns zero cases and the parity assertion fails on
+#: a count mismatch — a red CI badge on the mirror that says nothing
+#: about the SDK's correctness. Same marker, same reason, as
+#: ``test_conformance_corpus.py`` / ``test_conformance_pii.py``: skip off
+#: the monorepo, keep it a hard gate inside the monorepo.
+pytestmark = skip_without_corpus
 
 FIXTURES = Path(__file__).parent / "fixtures"
 COLD_FIXTURE = FIXTURES / "corpus_baseline_main.json"
