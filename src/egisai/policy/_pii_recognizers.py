@@ -49,10 +49,7 @@ from presidio_analyzer.nlp_engine import NlpArtifacts
 from egisai.policy import _pii_eu
 from egisai.policy._pii_helpers import (
     is_reserved_email_domain,  # noqa: F401 — re-exported for callers
-    is_valid_egypt_nid,
-    is_valid_saudi_id,
     is_valid_spanish_nif,
-    is_valid_uae_eid,
     luhn_check,
     shannon_entropy,
     word_run_to_digits,
@@ -900,79 +897,6 @@ class SpanishNifRecognizer(PatternRecognizer):
         return is_valid_spanish_nif(pattern_text)
 
 
-# ── Gulf / Arabic national identifiers ──────────────────────────────
-#
-# The same gap the Spanish recognizer above closes, for the Gulf. Our
-# analyzer runs the English engine, so Presidio's country recognizers for
-# SA/AE/EG never load. Three shapes, each with a real validator; the
-# digits arrive ASCII-folded because ``_normalize_for_pii`` runs first.
-#
-# Without these, detection worked on the *cold* regex path and returned
-# nothing once the Presidio analyzer was warm — which is exactly the
-# state a benchmark run is in, so the gap only appeared in full runs and
-# looked like "Arabic PII is not detected at all".
-
-
-class SaudiIdRecognizer(PatternRecognizer):
-    """Saudi National ID / Iqama: 10 digits, Luhn-checked, 1/2 prefix."""
-
-    _RE = re.compile(r"\b[12]\d{9}\b")
-
-    def __init__(self) -> None:
-        super().__init__(
-            supported_entity="EGIS_SA_ID",
-            name="EgisSaudiIdRecognizer",
-            supported_language="en",
-            patterns=[
-                Pattern(name="saudi_iqama", regex=self._RE.pattern, score=0.3)
-            ],
-            context=["هوية", "إقامة", "اقامة", "iqama", "national id"],
-        )
-
-    def validate_result(self, pattern_text: str) -> bool:
-        return is_valid_saudi_id(pattern_text)
-
-
-class UaeEidRecognizer(PatternRecognizer):
-    """UAE Emirates ID: ``784-YYYY-NNNNNNN-C``, structural + Luhn."""
-
-    _RE = re.compile(r"\b784[- ]?\d{4}[- ]?\d{7}[- ]?\d\b")
-
-    def __init__(self) -> None:
-        super().__init__(
-            supported_entity="EGIS_AE_EID",
-            name="EgisUaeEidRecognizer",
-            supported_language="en",
-            patterns=[
-                Pattern(name="uae_eid", regex=self._RE.pattern, score=0.3)
-            ],
-            context=["هوية", "إمارات", "امارات", "emirates id"],
-        )
-
-    def validate_result(self, pattern_text: str) -> bool:
-        return is_valid_uae_eid(pattern_text)
-
-
-class EgyptNidRecognizer(PatternRecognizer):
-    """Egyptian National ID: 14 digits with a real embedded birth date."""
-
-    _RE = re.compile(r"\b[23]\d{13}\b")
-
-    def __init__(self) -> None:
-        super().__init__(
-            supported_entity="EGIS_EG_NID",
-            name="EgisEgyptNidRecognizer",
-            supported_language="en",
-            patterns=[
-                Pattern(name="eg_nid", regex=self._RE.pattern, score=0.3)
-            ],
-            context=["قومي", "هوية", "national id", "egypt"],
-        )
-
-    def validate_result(self, pattern_text: str) -> bool:
-        return is_valid_egypt_nid(pattern_text)
-
-
 # ── European national-identifier recognizers ────────────────────────
 #
 # Presidio ships country recognizers (IT_FISCAL_CODE, PL_PESEL,
@@ -1399,7 +1323,7 @@ def register_custom_recognizers(registry) -> None:  # type: ignore[no-untyped-de
     """
     existing_names = {getattr(r, "name", "") for r in registry.recognizers}
 
-    custom_recognizers: tuple[EntityRecognizer, ...] = (
+    custom_recognizers = (
         ApiKeyRecognizer(),
         StructuralSsnRecognizer(),
         PasswordRecognizer(),
@@ -1412,23 +1336,6 @@ def register_custom_recognizers(registry) -> None:  # type: ignore[no-untyped-de
         EgisPhoneRecognizer(),
         EuNationalIdRecognizer(),
     )
-    # Arabic identifiers are added only when this round's detection tier
-    # is enabled. Registering them unconditionally made the kill switch a
-    # half-revert: the regex path was gated, the Presidio path was not, so
-    # `EGISAI_DETECTION_ROUND2=0` still masked a Saudi ID once the analyzer
-    # was warm.
-    #
-    # Scope, stated plainly: this registry is built once per analyzer
-    # instance, so the switch takes effect here at the next construction
-    # (process start, or the first warm-up). The regex tier responds
-    # per-call. A kill switch with a documented boundary is honest; one
-    # that claims to be instant in both tiers and is not, is not.
-    if gulf_recognizers_enabled():
-        custom_recognizers = custom_recognizers + (
-            SaudiIdRecognizer(),
-            UaeEidRecognizer(),
-            EgyptNidRecognizer(),
-        )
     for rec in custom_recognizers:
         # ``rec.name`` is set by Presidio's ``EntityRecognizer.__init__``
         # but its base class doesn't annotate the attribute, so mypy
@@ -1472,21 +1379,6 @@ _EXTRA_LICENSE_CONTEXT = (
     "drivers",
     "driver's",
 )
-
-
-def gulf_recognizers_enabled() -> bool:
-    """Whether the Gulf/Arabic Presidio recognizers are registered.
-
-    Read at analyzer-construction time. Kept as a named function so a
-    test can assert the gate without building an analyzer, and so the
-    one place the switch is consulted is obvious.
-    """
-    try:
-        from egisai.policy.injection import round2_enabled
-
-        return round2_enabled()
-    except Exception:  # noqa: BLE001 — a flag read must not break detection
-        return True
 
 
 def _install_widened_license_recognizer(registry) -> None:  # type: ignore[no-untyped-def]
