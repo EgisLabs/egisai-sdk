@@ -658,6 +658,70 @@ _DEFAULT_DANGEROUS_DB_OPERATIONS: tuple[str, ...] = (
     "DROP USER",
 )
 
+#: Statement shape each dangerous verb must be part of before it counts
+#: as SQL. Keyed by upper-cased verb from ``dangerous_operations``.
+#:
+#: A bare keyword is not a query. Before this gate existed, axis 2 of
+#: ``deny_db_query`` was a plain ``\bDELETE\b`` search over every tool
+#: call's arguments, so a read-only security audit that ran
+#: ``grep '(DROP|DELETE|ALTER)\s+TABLE'`` over a Java checkout was
+#: refused as a destructive database query. Nothing had touched a
+#: database; the word was inside a *search term*.
+#:
+#: Each form requires three things, which together are what separates a
+#: statement from a mention:
+#:
+#: 1. a statement boundary (start of the string, or after ``;``) before
+#:    the verb, so ``/sql/delete-from-users.sql`` and
+#:    ``rg 'DROP TABLE'`` are not statements;
+#: 2. the clause that makes the verb real (``DELETE`` needs ``FROM``,
+#:    ``ALTER`` needs its object kind, ``GRANT`` needs ``ON``);
+#: 3. an actual object identifier after that clause, so a regex
+#:    alternation like ``DELETE FROM|DROP TABLE`` — where the word is
+#:    followed by ``|`` — does not read as a statement.
+#:
+#: The identifier class is deliberately the same one axis 3 tolerates
+#: for table names (``\\w`` plus quotes/brackets/dots), plus ``*`` for
+#: the MySQL/Postgres wildcard grant target — ``GRANT ALL ON *.*`` and
+#: ``GRANT ALL PRIVILEGES ON db.*`` are the most common real privilege
+#: escalations, and a class without ``*`` let both through.
+#:
+#: Verbs an operator adds that are NOT in this map (``MERGE``,
+#: ``COPY INTO``, ``UNLOAD``…) keep the historical bare-keyword match.
+#: We have no grammar for a verb we did not ship, and silently
+#: narrowing an operator's own explicit choice is worse than the false
+#: positive — they opted in by naming it.
+_OBJECT = r"[\w.\"'`\[\]*]+"
+
+#: Privilege list in front of ``GRANT`` / ``REVOKE`` — ``ALL``,
+#: ``ALL PRIVILEGES``, ``SELECT, INSERT`` … Capped so the bounded
+#: repetition cannot be driven to a long backtrack by a pathological
+#: input, and flat (no nested quantifier) so it passes the ReDoS guard.
+_SQL_PRIVILEGES = r"[\w\s,*]{1,120}"
+
+_DANGEROUS_SQL_FORMS: dict[str, str] = {
+    "DROP": (
+        r"DROP\s+(?:TABLE|VIEW|INDEX|SCHEMA|DATABASE|USER|ROLE|FUNCTION"
+        r"|PROCEDURE|TRIGGER|SEQUENCE|TYPE|EXTENSION|MATERIALIZED|POLICY"
+        r"|TABLESPACE|OWNED)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?" + _OBJECT
+    ),
+    "TRUNCATE": r"TRUNCATE\s+(?:TABLE\s+)?" + _OBJECT,
+    "DELETE": r"DELETE\s+FROM\s+" + _OBJECT,
+    "ALTER": (
+        r"ALTER\s+(?:TABLE|INDEX|VIEW|SCHEMA|DATABASE|USER|ROLE|SEQUENCE"
+        r"|TYPE|FUNCTION|PROCEDURE|COLUMN|SYSTEM|SESSION)\s+" + _OBJECT
+    ),
+    "GRANT": r"GRANT\s+" + _SQL_PRIVILEGES + r"ON\s+" + _OBJECT,
+    "REVOKE": r"REVOKE\s+" + _SQL_PRIVILEGES + r"ON\s+" + _OBJECT,
+    "CREATE USER": r"CREATE\s+USER\s+" + _OBJECT,
+    "DROP USER": r"DROP\s+USER\s+(?:IF\s+EXISTS\s+)?" + _OBJECT,
+}
+
+#: Longest string leaf considered as a SQL candidate. Mirrors the cap
+#: ``_sql_unfiltered_mutation`` applies; a 200 KB blob pasted into a
+#: tool argument is not a statement worth regexing.
+_MAX_SQL_CANDIDATE_CHARS = 20_000
+
 # Financial / money-movement verbs. The default list of action
 # patterns scanned against tool names by ``deny_financial_action``
 # when the rule's ``action_patterns`` is empty. Conservative
@@ -3736,6 +3800,46 @@ def _walk_amount_values(obj: Any, field_names: tuple[str, ...]) -> list[float]:
     return out
 
 
+def _tool_call_payload(tc: dict[str, Any]) -> str:
+    """Best-effort searchable string for one tool call's arguments.
+
+    The provider patches normalize model-response tool calls to
+    ``{"name": ..., "arguments": <json str>}``, but the PreToolUse and
+    MCP-client gates hand us ``{"name": ..., "input": <dict>}`` instead
+    (see ``_patches/claude_agent_sdk.py`` and ``_patches/mcp_client.py``).
+    A rule that inspects arguments must see the same text regardless of
+    which path produced the call, so read both shapes and JSON-serialize
+    a dict / list ``input`` into the same string the argument matchers
+    expect. Returning ``""`` for a call that genuinely carries no
+    arguments is what lets each evaluator skip it.
+
+    Every runtime-governance evaluator (``deny_tool_call``,
+    ``deny_bash_command``, ``deny_db_query``, ``deny_financial_action``,
+    ``deny_resource_access``) reads arguments through this one helper.
+    Reading ``tc["arguments"]`` directly was a fail-open bug: the two
+    hook paths carry ``input`` instead, so their calls evaluated as
+    "no arguments" and every argument-based axis silently allowed.
+    """
+    args = tc.get("arguments")
+    if isinstance(args, str) and args:
+        return args
+    payload = tc.get("input")
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, dict | list):
+        try:
+            return json.dumps(payload, default=str, sort_keys=True)
+        except Exception:  # noqa: BLE001
+            return str(payload)
+    # A caller that stuffed a dict directly under ``arguments``.
+    if isinstance(args, dict | list):
+        try:
+            return json.dumps(args, default=str, sort_keys=True)
+        except Exception:  # noqa: BLE001
+            return str(args)
+    return ""
+
+
 def _deny_tool_call_match(
     policy: PolicyRule,
     context: OutputPolicyContext,
@@ -3790,8 +3894,12 @@ def _deny_tool_call_match(
     if arg_patterns or arg_max_chars is not None:
         for tc in context.tool_calls:
             tool_name = tc.get("name", "") or ""
-            arguments = tc.get("arguments", "") or ""
-            if not isinstance(arguments, str):
+            # ``_tool_call_payload`` normalizes the provider-response
+            # shape (``arguments``) and the PreToolUse / MCP-client
+            # shape (``input``) onto one string, so none of these axes
+            # go quiet depending on which patch produced the call.
+            arguments = _tool_call_payload(tc)
+            if not arguments:
                 continue
             if (
                 arg_max_chars is not None
@@ -3857,8 +3965,12 @@ def _deny_bash_command_match(
 
     for tool_call in context.tool_calls:
         tool_name = tool_call.get("name", "")
-        arguments = tool_call.get("arguments", "")
-        if not isinstance(tool_name, str) or not isinstance(arguments, str):
+        # Same shape normalization as ``deny_db_query`` — without it,
+        # a rule that fired on the provider-response path silently
+        # allowed ``rm -rf /`` when the same call arrived through a
+        # PreToolUse or MCP-client hook (``{"input": {...}}``).
+        arguments = _tool_call_payload(tool_call)
+        if not isinstance(tool_name, str) or not arguments:
             continue
         if not any(
             safe_search(tp, tool_name, re.IGNORECASE) for tp in tool_patterns
@@ -3983,26 +4095,196 @@ def _extract_sql_candidates(arguments: str) -> list[str]:
     walk any JSON we can parse and collect its string leaves; we also
     keep the raw blob as a fallback for tools that pass bare SQL.
     """
-    candidates: list[str] = []
+    return [
+        sql
+        for _, sql in _extract_sql_candidates_with_keys(arguments)
+    ]
+
+
+#: Argument field names whose string value is a SQL *statement to run*.
+#: A match here means the tool is being asked to execute the text.
+_EXECUTABLE_SQL_FIELDS: frozenset[str] = frozenset(
+    {
+        "sql", "query", "statement", "stmt", "sql_query", "sqlquery",
+        "sql_statement", "raw_sql", "rawsql", "command", "cmd", "q",
+    }
+)
+
+#: Argument field names whose string value is SQL being *searched for*,
+#: written, or described — not executed. A security audit greps for
+#: ``DROP TABLE``; a report quotes it; a regex alternation lists it.
+#: Treating those as a query is the false positive that refused a
+#: read-only Java audit as a destructive database operation.
+_NON_EXECUTING_SQL_FIELDS: frozenset[str] = frozenset(
+    {
+        "pattern", "patterns", "regex", "regexp", "search", "search_term",
+        "query_pattern", "grep", "filter", "glob",
+        "filepath", "file_path", "path", "filename", "file",
+        "content", "text", "body", "message", "description", "notes",
+        "comment", "prompt", "input", "code", "source_report",
+        "replacement", "old_string", "new_string",
+    }
+)
+
+
+def _extract_sql_candidates_with_keys(
+    arguments: str,
+) -> list[tuple[str, str]]:
+    """``[(field_name, string_value), …]`` for every string leaf.
+
+    ``field_name`` is the JSON key the string sat under (``""`` for the
+    raw blob and for strings inside arrays), so a caller can tell a
+    statement that will run (``{"query": "DROP TABLE t"}``) from one
+    that is merely data the agent is searching for or writing
+    (``{"pattern": "DROP TABLE"}``).
+
+    The raw blob is appended only when the arguments are NOT valid JSON
+    — that is the bare-SQL shape (``DELETE FROM users`` passed as the
+    whole argument string), and it has no field name at all. When the
+    JSON parses, its string leaves are authoritative: re-testing the
+    serialized blob would re-introduce every leaf the field-name filter
+    just excluded, since ``{"pattern": "DELETE FROM users"}`` still
+    contains ``FROM users``.
+    """
+    candidates: list[tuple[str, str]] = []
     try:
         obj = json.loads(arguments)
     except Exception:  # noqa: BLE001
         obj = None
 
-    def _walk(value: Any) -> None:
+    def _walk(value: Any, key: str) -> None:
         if isinstance(value, str):
-            candidates.append(value)
+            candidates.append((key, value))
         elif isinstance(value, dict):
-            for item in value.values():
-                _walk(item)
+            for item_key, item in value.items():
+                _walk(item, item_key if isinstance(item_key, str) else key)
         elif isinstance(value, list):
             for item in value:
-                _walk(item)
+                _walk(item, key)
 
     if obj is not None:
-        _walk(obj)
-    candidates.append(arguments)
+        _walk(obj, "")
+    else:
+        candidates.append(("", arguments))
     return candidates
+
+
+def _sql_candidates(arguments: str) -> list[str]:
+    """Distinct, size-capped SQL candidates for one tool call.
+
+    Wraps :func:`_extract_sql_candidates` with the dedupe and length cap
+    the matching axes need. A tool call whose arguments contain several
+    copies of the same string (a JSON blob *and* its raw form) should be
+    examined once, and a 200 KB pasted blob should not be regexed at
+    all — the cap is the same one ``_sql_unfiltered_mutation`` applies.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for candidate in _extract_sql_candidates(arguments):
+        if not candidate or len(candidate) > _MAX_SQL_CANDIDATE_CHARS:
+            continue
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        out.append(candidate)
+    return out
+
+
+def _executable_sql_candidates(arguments: str) -> list[str]:
+    """Candidates whose field name says the text is SQL to *execute*.
+
+    The verb axis uses this instead of :func:`_sql_candidates`. It drops
+    strings that sit under a field explicitly describing data rather
+    than a statement — ``{"pattern": "DROP TABLE"}`` from a security
+    audit's grep, ``{"content": "…DROP TABLE…"}`` from a report the
+    agent is writing, ``{"filePath": "delete-from-users.sql"}`` from a
+    read.
+
+    Three cases keep a candidate:
+
+    * the field name is one of :data:`_EXECUTABLE_SQL_FIELDS`;
+    * the field name is unknown (a vendor's own ``{"queryText": …}``) —
+      unknown is not evidence of harmlessness, and the content still has
+      to be a whole statement, so precision comes from the grammar
+      rather than from a field-name allowlist;
+    * the string is the raw blob (empty key) — a tool that passes bare
+      SQL has no field name to judge.
+
+    Only the fields in :data:`_NON_EXECUTING_SQL_FIELDS` are excluded,
+    which keeps detection open to wrappers we have never seen while
+    closing the one case that produced the false positive.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for key, value in _extract_sql_candidates_with_keys(arguments):
+        if not value or len(value) > _MAX_SQL_CANDIDATE_CHARS:
+            continue
+        if key and key.lower() in _NON_EXECUTING_SQL_FIELDS:
+            continue
+        if value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
+
+
+def _sql_statements(candidate: str) -> list[str]:
+    """Split one candidate string into individual statements.
+
+    A statement is what sits between ``;`` separators, trimmed. Splitting
+    (rather than searching the blob) is what lets the verb axis require
+    the *whole* statement to look like SQL: prose that happens to contain
+    ``ALTER TABLE`` mid-sentence keeps its other words, so it can never
+    satisfy a full-statement match.
+
+    Empty pieces and the trailing fragment after a final ``;`` are
+    dropped, so ``"DELETE FROM users;"`` yields exactly one statement and
+    ``"SELECT 1; DROP TABLE users"`` yields two — judged independently,
+    matching the lexical fallback's documented per-statement contract.
+    """
+    return [piece.strip() for piece in candidate.split(";") if piece.strip()]
+
+
+def _statement_is_dangerous(statement: str, op_re: str) -> bool:
+    """True when the statement OPENS with the verb's SQL form.
+
+    Anchored at the start of the statement — not ``search`` anywhere in
+    it. The dangerous part of a query is the leading verb; a statement
+    that merely *mentions* it is data. Three false positives collapse:
+
+    * ``"the service runs DROP TABLE users on boot"`` — a sentence in a
+      report the agent is writing. Does not start with ``DROP``.
+    * ``"(DROP|DELETE|ALTER)\\s+TABLE"`` — a search pattern. Starts with
+      ``(``, not ``DROP``.
+    * ``rg 'DROP TABLE' src/`` — a shell command wrapping a search
+      term. Starts with ``rg``.
+
+    Deliberately NOT a full-statement match: ``DELETE FROM users WHERE
+    id = 5`` and ``DROP TABLE users CASCADE`` must still fire, and
+    neither is fully described by the verb's own grammar. Anchoring at
+    the start captures "this statement opens with a destructive verb"
+    without demanding to understand the rest of SQL.
+    """
+    return safe_search(rf"\A(?:{op_re})", statement, re.IGNORECASE) is not None
+
+
+def _dangerous_operation_regex(op: str) -> str:
+    """Build the matching regex for one ``dangerous_operations`` entry.
+
+    Shipped verbs (``DROP``, ``DELETE`` …) get their statement grammar
+    from :data:`_DANGEROUS_SQL_FORMS`, which requires the clause and
+    object that make the verb real. A verb the operator added that we
+    did not ship keeps the historical bare-keyword form: we have no
+    grammar for it, and narrowing an explicit operator choice would be
+    a silent behaviour change in the permissive direction.
+    """
+    form = _DANGEROUS_SQL_FORMS.get(op.strip().upper())
+    if form is not None:
+        return form
+    # Legacy path: word-boundary on each side, multi-word entries
+    # ("CREATE USER") treated as literal whitespace runs so
+    # ``create    user`` still matches.
+    return r"\b" + r"\s+".join(re.escape(part) for part in op.split()) + r"\b"
 
 
 def _sql_unfiltered_mutation(arguments: str) -> str | None:
@@ -4028,11 +4310,14 @@ def _sql_unfiltered_mutation(arguments: str) -> str | None:
     Returning ``None`` from *both* paths is the only "not detected"
     answer, and it means what it says: the text is not an unfiltered
     mutation, not that the detector was unavailable.
+
+    Candidates come from :func:`_executable_sql_candidates`, so a
+    statement sitting under a data-shaped field (a grep ``pattern``, a
+    file ``content``, a ``filePath``) is not treated as an executed
+    query. Without that filter, a read-only audit grepping for
+    ``DELETE FROM users`` was reported as an unfiltered table wipe.
     """
-    candidates = [
-        sql for sql in _extract_sql_candidates(arguments)
-        if sql and len(sql) <= 20_000
-    ]
+    candidates = _executable_sql_candidates(arguments)
     if not candidates:
         return None
 
@@ -4109,6 +4394,34 @@ def _lexical_unfiltered_mutation(sql: str) -> str | None:
     return None
 
 
+def _matched_message(
+    policy: PolicyRule,
+    detail: str,
+) -> str:
+    """Compose the operator-facing refusal message for one match.
+
+    ``config.message`` has always won over the engine's default, and it
+    still does — but it used to win *completely*: a rule that shipped
+    "Destructive database query was blocked." produced that string for
+    every axis, so an audit row could not distinguish a real
+    ``DROP TABLE`` from a filename that happened to contain a verb. The
+    operator's sentence now leads, and the engine's specific detail
+    (which operation, which table, which tool) follows in parentheses so
+    the audit trail stays diagnosable.
+
+    The suffix is appended only when the operator's message doesn't
+    already contain it, so a custom message that happens to repeat the
+    detail verbatim isn't doubled up.
+    """
+    custom = policy.config.get("message")
+    if not isinstance(custom, str) or not custom.strip():
+        return detail
+    custom = custom.strip()
+    if not detail or detail in custom:
+        return custom
+    return f"{custom} ({detail})"
+
+
 def _deny_db_query_match(
     policy: PolicyRule,
     context: OutputPolicyContext,
@@ -4120,31 +4433,40 @@ def _deny_db_query_match(
     invoke databases under a thousand different tool wrappers
     (``run_sql``, ``execute_query``, ``db.query``, ``snowflake_run``).
     Looking only at tool names misses the long tail. We instead
-    scan the arguments blob of every tool call for SQL-like text.
+    scan the arguments of every tool call for SQL-like text.
 
-    Three independent matching axes:
+    Four independent matching axes:
 
     * ``query_patterns`` — operator's full-regex list against the
-      argument string of each tool call.
+      argument string of each tool call. Operator-authored, so it is
+      applied verbatim: whoever wrote the regex knows the tool shape.
     * ``denied_tables`` — table names. We match
-      ``\\b(FROM|UPDATE|INTO|TABLE)\\s+["`]?<table>\\b``.
+      ``\\b(FROM|UPDATE|INTO|TABLE|JOIN)\\s+["`]?<table>\\b``.
     * ``dangerous_operations`` — top-level SQL verbs (default: DROP /
-      TRUNCATE / ALTER / GRANT / REVOKE / CREATE USER / DROP USER).
-      ``DELETE`` and ``UPDATE`` are **not** in the default list: they
-      are ordinary writes, and blocking every one of them made this rule
-      refuse routine agent traffic while making the
-      ``block_unfiltered_mutations`` axis unobservable. Add them
-      explicitly for a "no deletes at all" posture. Set
-      ``block_dangerous_defaults: false`` to disable the list entirely.
+      TRUNCATE / DELETE / ALTER / GRANT / REVOKE / CREATE USER /
+      DROP USER). A shipped verb only fires when it is part of a real
+      statement — the clause and object that make it a query, at a
+      statement boundary (see :data:`_DANGEROUS_SQL_FORMS`). That is
+      what keeps a read-only audit's ``grep 'DELETE FROM'`` from being
+      refused as a destructive query. Verbs an operator adds beyond the
+      shipped set keep the historical bare-keyword match.
     * ``block_unfiltered_mutations`` (default ``True``) — an AST-based
       axis that blocks a ``DELETE``/``UPDATE`` with no ``WHERE`` clause
       (a table-wide wipe) even when the verb isn't in
       ``dangerous_operations``, while leaving a scoped
       ``DELETE … WHERE id = 5`` alone. Uses ``sqlparse`` when
-      installed; a no-op otherwise. Set ``false`` to disable.
+      installed; the lexical fallback that runs without it is narrower,
+      not absent. Set ``false`` to disable.
+
+    Arguments are read through :func:`_tool_call_payload`, so a call
+    arrives intact whether the patch produced
+    ``{"name": …, "arguments": <json str>}`` (the provider-response
+    shape) or ``{"name": …, "input": <dict>}`` (the PreToolUse /
+    MCP-client shape). Reading only ``arguments`` meant every rule of
+    this type silently allowed traffic on those two paths.
 
     Operators can scope this to specific tools via ``tool_patterns``
-    (default: any tool whose call arguments look SQL-shaped).
+    (default: every tool, because detection is content-based).
     """
     query_patterns = _config_str_list(policy.config, "query_patterns")
     denied_tables = _config_str_list(policy.config, "denied_tables")
@@ -4166,10 +4488,15 @@ def _deny_db_query_match(
 
     tool_patterns = _config_str_list(policy.config, "tool_patterns")
 
+    # Compiled once per evaluation rather than once per tool call: an
+    # agent turn can carry dozens of calls and a rule a dozen verbs.
+    # ``_dangerous_operation_regex`` is pure, so hoisting is safe.
+    op_patterns = [(op, _dangerous_operation_regex(op)) for op in dangerous_ops]
+
     for tool_call in context.tool_calls:
         tool_name = tool_call.get("name", "") or ""
-        arguments = tool_call.get("arguments", "") or ""
-        if not isinstance(arguments, str) or not arguments:
+        arguments = _tool_call_payload(tool_call)
+        if not arguments:
             continue
         # Optional tool-name scoping; default applies to any tool.
         if tool_patterns and not any(
@@ -4185,11 +4512,31 @@ def _deny_db_query_match(
                     type=policy.type,
                     verdict="block",
                     reason_code="db_query_blocked",
-                    message=policy.config.get(
-                        "message",
+                    message=_matched_message(
+                        policy,
                         f"Database query in '{tool_name}' was blocked.",
                     ),
                 )
+
+        # The statement-shaped views of this call's arguments. Computed
+        # once per tool call, and only when an axis actually needs it: a
+        # rule with only ``query_patterns`` (the common case when an
+        # operator wrote their own regexes) never pays for the JSON walk,
+        # and a turn with dozens of calls pays one walk each rather than
+        # one per axis. ``None`` means "not computed yet".
+        #
+        # A plain variable plus a small local function, rather than a
+        # closure capturing the loop variable — capturing it would read
+        # whichever call the loop had reached by the time it ran
+        # (ruff B023), which is the cross-call confusion this rule
+        # exists to prevent. The arguments are passed explicitly.
+        statement_views: list[str] | None = None
+
+        def _views(arguments_blob: str) -> list[str]:
+            nonlocal statement_views
+            if statement_views is None:
+                statement_views = _executable_sql_candidates(arguments_blob)
+            return statement_views
 
         # Axis 2b: unfiltered mass mutation, via SQL AST. Catches a
         # table-wide DELETE/UPDATE (no WHERE) that a narrowed
@@ -4226,34 +4573,34 @@ def _deny_db_query_match(
                     # ``db_query_blocked``. The axis runs first, so when
                     # a wipe is the reason it names itself.
                     reason_code="db_unfiltered_mutation",
-                    message=policy.config.get(
-                        "message",
+                    message=_matched_message(
+                        policy,
                         f"Unfiltered {verb} (no WHERE clause) in tool "
                         f"'{tool_name}' was blocked.",
                     ),
                 )
 
-        # Axis 2: dangerous operations. We use word-boundary anchors
-        # so 'DROP' fires on 'DROP TABLE' but not on 'tear-DROP-shaped'.
-        for op in dangerous_ops:
-            # Build a tolerant pattern: word-boundary on each side,
-            # and treat operator-supplied multi-word strings ("CREATE
-            # USER") as literal whitespace runs.
-            op_re = r"\b" + r"\s+".join(
-                re.escape(part) for part in op.split()
-            ) + r"\b"
-            if safe_search(op_re, arguments, re.IGNORECASE):
-                return MatchedPolicyRecord(
-                    name=policy.name,
-                    type=policy.type,
-                    verdict="block",
-                    reason_code="db_query_blocked",
-                    message=policy.config.get(
-                        "message",
-                        f"Dangerous SQL operation '{op}' in tool '{tool_name}' "
-                        f"was blocked.",
-                    ),
-                )
+        # Axis 2: dangerous operations. The pattern for a shipped verb
+        # describes a statement opening, and it must match at the START
+        # of a statement — not a word inside prose, a regex alternation,
+        # or a search term. See ``_statement_is_dangerous``.
+        for op, op_re in op_patterns:
+            for view in _views(arguments):
+                if any(
+                    _statement_is_dangerous(statement, op_re)
+                    for statement in _sql_statements(view)
+                ):
+                    return MatchedPolicyRecord(
+                        name=policy.name,
+                        type=policy.type,
+                        verdict="block",
+                        reason_code="db_query_blocked",
+                        message=_matched_message(
+                            policy,
+                            f"Dangerous SQL operation '{op}' in tool "
+                            f"'{tool_name}' was blocked.",
+                        ),
+                    )
 
         # Axis 3: denied tables. We look for the table name appearing
         # in a SQL position that mutates / reads from it. Backticks /
@@ -4261,6 +4608,12 @@ def _deny_db_query_match(
         # backslash-escaped quotes that appear when the SQL string
         # arrives JSON-encoded inside the tool's arguments
         # (``"sql": "SELECT * FROM \"users\""``).
+        #
+        # Searched over ``_views()``, not the raw blob, for
+        # the same reason the verb axis is: a grep ``pattern`` of
+        # ``DELETE FROM users`` is a search term, not a query against
+        # the ``users`` table, and a report quoting a forbidden table
+        # is not a read of it.
         for table in denied_tables:
             tbl_re = (
                 r"\b(?:FROM|UPDATE|INTO|TABLE|JOIN)\s+"
@@ -4268,14 +4621,17 @@ def _deny_db_query_match(
                 + re.escape(table)
                 + r"\\*['`\"\]]?\b"
             )
-            if safe_search(tbl_re, arguments, re.IGNORECASE):
+            if any(
+                safe_search(tbl_re, view, re.IGNORECASE)
+                for view in _views(arguments)
+            ):
                 return MatchedPolicyRecord(
                     name=policy.name,
                     type=policy.type,
                     verdict="block",
                     reason_code="db_query_blocked",
-                    message=policy.config.get(
-                        "message",
+                    message=_matched_message(
+                        policy,
                         f"Database query against table '{table}' "
                         f"in tool '{tool_name}' was blocked.",
                     ),
@@ -4340,7 +4696,12 @@ def _deny_financial_action_match(
 
     for tool_call in context.tool_calls:
         tool_name = tool_call.get("name", "") or ""
-        arguments = tool_call.get("arguments", "") or ""
+        # Same shape normalization the sibling evaluators use: the
+        # provider-response path carries ``arguments`` (a JSON string),
+        # the PreToolUse / MCP-client paths carry ``input`` (a dict).
+        # Reading only ``arguments`` made the amount / destination /
+        # currency axes silently no-ops on those two paths.
+        arguments = _tool_call_payload(tool_call)
         if not isinstance(tool_name, str):
             continue
         # The financial axis ONLY fires for tool calls that look
@@ -4467,40 +4828,6 @@ def _walk_currency_values(obj: Any) -> list[str]:
 # * Not a substitute for the source system's own permissions. It is a
 #   second, agent-scoped gate an operator controls centrally.
 
-
-def _tool_call_payload(tc: dict[str, Any]) -> str:
-    """Best-effort searchable string for one tool call's arguments.
-
-    The provider patches normalize model-response tool calls to
-    ``{"name": ..., "arguments": <json str>}``, but the PreToolUse and
-    MCP-client gates hand us ``{"name": ..., "input": <dict>}`` instead
-    (see ``_patches/claude_agent_sdk.py`` and ``_patches/mcp_client.py``).
-    A resource rule must see the file id / path regardless of which path
-    produced the call, so read both shapes and JSON-serialize a dict /
-    list ``input`` into the same string the argument matchers expect.
-    """
-    args = tc.get("arguments")
-    if isinstance(args, str) and args:
-        return args
-    payload = tc.get("input")
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, dict | list):
-        try:
-            import json as _json
-
-            return _json.dumps(payload, default=str, sort_keys=True)
-        except Exception:  # noqa: BLE001
-            return str(payload)
-    # A caller that stuffed a dict directly under ``arguments``.
-    if isinstance(args, dict | list):
-        try:
-            import json as _json
-
-            return _json.dumps(args, default=str, sort_keys=True)
-        except Exception:  # noqa: BLE001
-            return str(args)
-    return ""
 
 
 def _identity_in(value: str, entries: list[str]) -> bool:
