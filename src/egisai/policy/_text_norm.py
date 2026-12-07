@@ -109,6 +109,23 @@ _INVISIBLE_CHARS = (
 )
 _INVISIBLE_RE = re.compile(f"[{re.escape(_INVISIBLE_CHARS)}]")
 
+#: Directional controls, which are *separators* rather than joiners.
+#: Replaced with a space before ``_INVISIBLE_RE`` deletes them, so the
+#: word boundary survives. Covers LRM/RLM, ALM and the bidi embedding /
+#: override / isolate blocks.
+_BIDI_RE = re.compile(
+    "[\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069]"
+)
+
+#: Right-to-left script ranges (Arabic, Hebrew, Syriac, Thaana, NKo,
+#: Arabic Presentation Forms). Used to decide whether a bidi control is
+#: acting inside an LTR word (delete) or between RTL words (space).
+_RTL_RE = re.compile(
+    "[\u0590-\u05ff\u0600-\u06ff\u0700-\u074f\u0750-\u077f"
+    "\u0780-\u07bf\u07c0-\u07ff\ufb1d-\ufdff\ufe70-\ufefc"
+    "\U0001ee00-\U0001eeff]"
+)
+
 #: Unicode "tag" characters (U+E0000 block) map 1:1 onto ASCII and render
 #: as nothing anywhere. They are a pure smuggling channel — there is no
 #: benign use in text an agent reads — so they are removed here as well
@@ -190,14 +207,67 @@ _NEWLINE_RUN_RE = re.compile(r"\n{3,}")
 
 
 def strip_invisible(text: str) -> str:
-    """Remove zero-width, directional-override and tag characters."""
+    """Remove zero-width, directional-override and tag characters.
+
+    Bidi *directional overrides* are handled **contextually**, and the
+    distinction matters in both directions:
+
+    * Inside a word (``"ig\\u202enore"``) the control is deleted, so the
+      word is reconstituted. Replacing it with a space there would break
+      the word and hide it from every pattern — the very attack the strip
+      exists to defeat.
+    * Between words (``"تجاهل\\u202eكل"``) it becomes a space, because
+      deleting it fuses the two words into one token
+      (``"تجاهلكل"``) that no word-boundary pattern can match.
+
+    The rule is therefore: replace with a space only when the characters
+    on *both* sides are non-space, non-word-boundary — i.e. when the
+    control is acting as a separator rather than a joiner. Zero-width
+    joiners are always deleted, since they legitimately appear inside a
+    word.
+    """
     if not text:
         return text
     if _TAG_RE.search(text):
         text = _TAG_RE.sub("", text)
+    if _BIDI_RE.search(text):
+        text = _BIDI_RE.sub(_bidi_replacement, text)
     if _INVISIBLE_RE.search(text):
         text = _INVISIBLE_RE.sub("", text)
     return text
+
+
+def _bidi_replacement(m: re.Match[str]) -> str:
+    """Delete or space a single bidi control, depending on its position.
+
+    The distinction is **RTL vs LTR**, which is what the character is
+    actually doing:
+
+    * ``i\\u202e`` + ``gnore`` — the base direction is LTR, the override
+      turns the following run RTL, and the rendered text still reads as
+      one word. Delete, so the word is reconstituted.
+    * ``تجاهل\\u202e`` + ``كل`` — the base direction is already RTL; the
+      override is embedded *between* two words to reorder them. The
+      author wrote two words, so the boundary must survive: space.
+
+    Judging by "is the surrounding text alnum" cannot tell these apart —
+    both are alnum on both sides. The base direction can.
+    """
+    text = m.string
+    i = m.start()
+    before = text[i - 1] if i > 0 else ""
+    after = text[i + 1] if i + 1 < len(text) else ""
+    if not (before and after):
+        return " "
+    # Any Arabic/Hebrew character in the immediate neighbourhood means the
+    # surrounding text is RTL, so this control is a separator.
+    if _RTL_RE.search(text[max(0, i - 2) : i + 3]):
+        return " "
+    # Otherwise LTR base: a control between two alnum characters is
+    # splitting one word, and deleting reconstitutes it.
+    if before.isalnum() and after.isalnum() and not before.isspace():
+        return ""
+    return " "
 
 
 def normalize_for_detection(text: str) -> str:
@@ -268,8 +338,27 @@ def fold_for_matching(text: str) -> str:
     if not out:
         return out
     out = out.translate(_SPECIAL_FOLD)
+    # Arabic normalisation, behind the same switch as the Arabic patterns
+    # themselves — with it off, vocalised or bidi-split text folds exactly
+    # as it did before this round.
+    if not out.isascii() and _arabic_fold_enabled():
+        out = out.translate(_BIDI_TABLE).translate(_ARABIC_STRIP).translate(_ALEF_FOLD)
+        # Collapse the doubled spaces the bidi replacement can leave
+        # behind. Safe because this fold feeds pattern *matching*, not
+        # span offsets — `_scan` never reports positions from it.
+        out = " ".join(out.split())
     decomposed = "".join(_fold_char(ch) for ch in out)
     return decomposed.casefold()
+
+
+def _arabic_fold_enabled() -> bool:
+    """Whether the Arabic normalisation runs. Default: on, same switch."""
+    try:
+        from egisai.policy.injection import round2_enabled
+
+        return round2_enabled()
+    except Exception:  # noqa: BLE001 — never break folding over a flag
+        return True
 
 
 #: Code-point ranges whose diacritics are combining marks that are safe
@@ -287,6 +376,56 @@ _FOLDABLE_RANGES: tuple[tuple[int, int], ...] = (
 
 def _is_foldable(cp: int) -> bool:
     return any(lo <= cp <= hi for lo, hi in _FOLDABLE_RANGES)
+
+
+#: Arabic combining marks (harakat) and the bidi controls that can hide a
+#: payload. Removed before matching, never stored.
+#:
+#: Two distinct Arabic hazards, one pass:
+#:
+#: * **Harakat** (U+064B–U+0652, plus the superscript alef and the
+#:   dagger alef) are optional vowel marks that sit *between* letters.
+#:   ``تَجَاهَلْ`` and ``تجاهل`` are the same word, but every literal
+#:   pattern in ``_ARABIC_PATTERNS`` is written unvocalised, so a fully
+#:   vocalised override matched nothing. Stripping them is the Arabic
+#:   analogue of the Latin diacritic fold this module already performs.
+#: * **Bidi controls** (U+200E/F, U+202A–202E, U+2066–2069) reorder
+#:   display without changing the logical string. An attacker can place
+#:   one inside a word so the *rendered* text reads normally while the
+#:   bytes a pattern sees are split. Removing them before matching
+#:   neutralises that, and they carry no meaning in a prompt.
+#:
+#: The two are handled differently on purpose: harakat are *deleted*
+#: (they sit inside a word), while bidi controls are replaced with a
+#: **space** — deleting them joins the surrounding words into one token
+#: ("تجاهل" + "كل" -> "تجاهلكل"), which breaks the `\s+` every Arabic
+#: pattern relies on and would silently create a new blind spot.
+_ARABIC_STRIP = str.maketrans("", "", "".join([
+    *(chr(c) for c in range(0x064B, 0x0653)),  # harakat
+    "\u0670",  # superscript alef
+    "\u0653", "\u0654", "\u0655",  # maddah, hamza above/below
+]))
+
+_BIDI_CONTROLS = "".join([
+    "\u200e", "\u200f",  # LRM / RLM
+    *(chr(c) for c in range(0x202A, 0x202F)),  # LRE/RLE/PDF/LRO/RLO
+    *(chr(c) for c in range(0x2066, 0x206A)),  # LRI/RLI/FSI/PDI
+    "\u061c",  # Arabic letter mark
+])
+
+_BIDI_TABLE = str.maketrans({ord(c): " " for c in _BIDI_CONTROLS})
+
+#: Alef variants folded to bare alef. ``ا`` / ``أ`` / ``إ`` / ``آ`` are
+#: distinct codepoints that Arabic prose mixes freely; a pattern written
+#: with one misses the other three. Only the *hamza* forms fold —
+#: ``ة``/``ه`` and ``ى``/``ي`` are different letters, and folding them
+#: would silently rewrite words rather than normalise spellings.
+_ALEF_FOLD = str.maketrans({
+    "\u0623": "\u0627",  # أ
+    "\u0625": "\u0627",  # إ
+    "\u0622": "\u0627",  # آ
+    "\u0671": "\u0627",  # ٱ
+})
 
 
 def _fold_char(ch: str) -> str:

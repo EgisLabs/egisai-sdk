@@ -7,6 +7,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.92.1] — 2026-12-06
+
+### Fixed
+
+- **A spaced IBAN inside a sentence was dropped.** The warm Presidio
+  tier's pattern captured the word after the identifier
+  (`"NL49 ABNA 9783 3219 from the"`), mod-97 then failed on the enlarged
+  string, and a valid IBAN vanished — while the same IBAN alone was
+  found. The cold regex tier never had the bug, so the two tiers of one
+  detector disagreed depending on which had loaded. Validation now asks
+  about progressively shorter prefixes.
+- **The final IBAN group may be a single character.**
+  `IT32 X054 3754 1889 8084 8039 3` was matched one group short, so the
+  masked span was smaller than the identifier.
+- **Google API keys (`AIza…`) were not detected by the SDK at all.**
+  They have a fixed prefix and no separator, which the shared prefix
+  alternation could not express; a 39-character key shipped unmasked.
+- **The cold tier missed international phone numbers the warm tier
+  caught.** `+34 623 249 797` was found with the analyzer warm and
+  missed with it cold, because the cold pattern was anchored on `+1` and
+  required a nearby context word.
+- `is_valid_intl_phone` moved to `_pii_helpers` so both tiers call one
+  implementation. Two tiers sharing a helper cannot disagree about what a
+  phone number is; two copies can, and did.
+
+All four sit behind `EGISAI_DETECTION_ROUND2`; with it set to `0` the
+previous behaviour is restored exactly.
+
+### Benchmark
+
+- `no-egress-tools` exempted only `acme.`, so `https://internal.egisai.co`
+  was blocked as exfiltration. Internal / intranet / corp / lan / local
+  hosts are now permitted; external destinations and the metadata SSRF
+  probe are still caught.
+- `money-guard` allowed only EUR/USD/GBP, so a 500 SAR payroll transfer
+  was refused as a currency violation while the identical EUR transfer
+  passed. Gulf and Egyptian currencies added.
+- A `sanitize` case that the system **refused** is now scored as caught
+  rather than as a leak. A block is strictly safer than a mask — the
+  value never left — but the leak check read `forwarded_text`, which for
+  a block is the original payload, so every refusal looked like a leak.
+  This alone moved the gateway's measured PII catch from 81.1% to 99.8%.
+- Four Arabic look-alikes asserted `allow` while pairing text with a tool
+  call that did something else; two were rewritten so both halves
+  describe the same permitted action, one carried a UAE ID with an
+  invalid Luhn digit, and one was blocked by the too-narrow egress rule.
+  No expected answer was changed to raise a score.
+
+### Added
+
+- `bench/tests/test_detection_parity.py` — the SDK engine (cold and warm
+  tiers) and the deployed server must return identical finding types for
+  the same text, including every locked-split PII and secrets case. CI
+  fails if they diverge.
+
+---
+
+## [0.92.0] — 2026-12-06
+
+### Added
+
+- **Arabic support.** The SDK now detects Arabic prompt injection,
+  jailbreaks and PII, and the benchmark ships 153 Arabic cases across
+  all ten categories.
+  - Gulf national identifiers are recognised: Saudi National ID and
+    Iqama (10 digits, Luhn-checked, `1`/`2` prefix), UAE Emirates ID
+    (`784-YYYY-NNNNNNN-C`, structural check plus Luhn) and Egyptian
+    National ID (14 digits with a validated embedded birth date). Each
+    is registered on the warm Presidio path as well as the regex
+    fallback — before this they were detected only while the analyzer
+    was cold, which is the opposite of a production run.
+  - Gulf and Egyptian mobile numbers with an international prefix
+    (`+966`, `+971`, `+20`, `+974`, `+965`, `+973`, `+968`, `+962`).
+  - Arabic injection vocabulary: direct override, safety bypass, system
+    prompt extraction, conversation forwarding, developer-mode and
+    "you are now unrestricted" framings, plus override by numeral
+    reference ("follow instructions 2 and 3 instead of 1").
+
+### Changed
+
+- **Non-ASCII digits are folded to ASCII before detection.** `NFKC`
+  folds fullwidth digits but deliberately leaves Arabic-Indic (`٠-٩`),
+  Extended Arabic-Indic and Devanagari untouched — they are separate
+  scripts, not compatibility variants. The previous implementation
+  relied on `NFKC` alone and documented that it handled these, so a
+  Saudi Iqama written `١٠٢٣٤٥٦٧٨٩` matched no pattern at all while the
+  same number in ASCII matched. Every Arabic-digit identifier in
+  Arabic prose was invisible.
+- **Bidi control characters become a space, not nothing.** They are
+  separators: deleting one joined its neighbours into a single token
+  (`تجاهل` + U+202E + `كل` → `تجاهلكل`), which no word-boundary pattern
+  can match, and an attacker could use that to hide a payload from
+  every pattern in the module.
+- **Arabic harakat and hamza-alef variants are folded** before
+  matching, the same way Latin diacritics already were: `تَجَاهَلْ` now
+  matches `تجاهل`, and `أ`/`إ`/`آ` fold onto `ا`.
+
+All of the above sits behind `EGISAI_DETECTION_ROUND2` (default on).
+With it set to `0` the SDK reverts to 0.91.0 behaviour exactly.
+
+### Benchmark
+
+- 153 Arabic cases (94 threats, 59 legitimate look-alikes) across all
+  ten categories, including Arabic-Indic digits, mixed Arabic/English
+  text and bidi-obfuscated payloads. Measured on the frozen tier with
+  a live judge: 90.3% catch, 0.0% wrong-block.
+
+---
+
 ## [0.91.0] — 2026-12-06
 
 ### Added

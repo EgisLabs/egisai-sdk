@@ -203,6 +203,13 @@ CANONICAL_TYPES: tuple[PiiTypeSpec, ...] = (
             "ES_NIF",
             "ES_NIE",
             "EGIS_ES_NIF",
+            # Gulf / Arabic. Added with the Arabic corpus: these had no
+            # warm-path recognizer at all, so they were detected only
+            # while the analyzer was cold — the opposite of a production
+            # run, where Presidio is always warm.
+            "EGIS_SA_ID",
+            "EGIS_AE_EID",
+            "EGIS_EG_NID",
             "PL_PESEL",
             "FI_PERSONAL_IDENTITY_CODE",
             "KR_RRN",
