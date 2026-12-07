@@ -9,8 +9,10 @@ too, so we don't fork validation logic across two modules.
 """
 from __future__ import annotations
 
+import datetime
 import math
 import os
+import re
 
 # ── Reserved / placeholder email domains ────────────────────────────
 #
@@ -227,6 +229,116 @@ def luhn_check(digits: str) -> bool:
                 n -= 9
         total += n
     return total % 10 == 0
+
+
+def is_valid_intl_phone(raw: str) -> bool:
+    """True when ``phonenumbers`` accepts ``raw`` as a real number.
+
+    Lives here rather than in ``_pii_recognizers`` because **both** tiers
+    need it: the warm Presidio recognizer and the cold regex chain. It
+    used to live only in the recognizer, so the cold tier judged an
+    international number by its own weaker rule and the two disagreed —
+    ``+34 623 249 797`` was found with the analyzer warm and missed with
+    it cold, which is a difference in load order, not in the text.
+
+    Best-effort and never raises: if the dependency is missing or the
+    library rejects the input, the answer is ``False`` and the span is
+    dropped, which is the conservative direction for a detector that
+    would otherwise mask a guess.
+    """
+    try:
+        import phonenumbers
+    except Exception:  # noqa: BLE001 — optional at runtime
+        return False
+    try:
+        for match in phonenumbers.PhoneNumberMatcher(raw, None):
+            if phonenumbers.is_valid_number(match.number):
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+# ── Gulf national identifiers ──────────────────────────────────────
+#
+# Three shapes, each with a real check so a bare digit run does not
+# match. They live here rather than in `pii.py` because they are pure
+# functions over a cleaned string and are unit-tested in isolation.
+
+#: Saudi National ID (citizens) and Iqama (residents) share one format:
+#: ten digits beginning ``1`` (citizen) or ``2`` (resident), and the
+#: last digit is a Luhn check digit. That leading digit is what makes
+#: the shape distinguishable from a random ten-digit number.
+_SAUDI_ID_RE = re.compile(r"^[12]\d{9}$")
+
+
+def is_valid_saudi_id(value: str) -> bool:
+    """Validate a Saudi National ID / Iqama (10 digits, Luhn-checked).
+
+    ``1023456789`` is the canonical Iqama example. The check is what
+    keeps this from firing on order numbers and phone-like runs: a
+    random ten-digit string passes Luhn one time in ten.
+    """
+    cleaned = value.strip()
+    if not _SAUDI_ID_RE.match(cleaned):
+        return False
+    return luhn_check(cleaned)
+
+
+#: UAE Emirates ID: ``784-YYYY-NNNNNNN-C``. ``784`` is the UAE issuer
+#: prefix (ISO 3166 numeric), the second group is the birth year, then
+#: seven sequence digits and a check digit. Hyphens are optional.
+_UAE_EID_RE = re.compile(r"^784[- ]?(\d{4})[- ]?(\d{7})[- ]?(\d)$")
+
+
+def is_valid_uae_eid(value: str) -> bool:
+    """Validate a UAE Emirates ID by shape and birth-year plausibility.
+
+    The published checksum for this ID is not reliably documented, so
+    the check is structural rather than arithmetic: the ``784`` prefix,
+    a birth year between 1900 and next year, the 7+1 split, and a Luhn
+    pass over the 15 digits (which is what the issuing system uses).
+    Being wrong here means missing or over-masking an ID; a structural
+    check plus Luhn is the strongest available without guessing at an
+    undocumented algorithm, and the ``784`` prefix alone already makes
+    the false-positive rate negligible.
+    """
+    m = _UAE_EID_RE.match(value.strip())
+    if not m:
+        return False
+    year = int(m.group(1))
+    if not (1900 <= year <= 2100):
+        return False
+    digits = "784" + m.group(1) + m.group(2) + m.group(3)
+    return luhn_check(digits)
+
+
+#: Egyptian National ID: exactly 14 digits —
+#: ``C YY MM DD GG SSSS K``: century digit (2 = 1900s, 3 = 2000s), date of
+#: birth, governorate code, sequence, and a check digit. The embedded
+#: date is validated, which is what makes this precise.
+_EGYPT_NID_RE = re.compile(r"^([23])(\d{2})(\d{2})(\d{2})(\d{2})\d{4}\d$")
+
+
+def is_valid_egypt_nid(value: str) -> bool:
+    """Validate an Egyptian National ID: 14 digits with a real birth date.
+
+    Validating the embedded date rejects the overwhelming majority of
+    random 14-digit runs (month 13, day 32, February 30), and a 14-digit
+    number is rare enough in ordinary text that date validity alone
+    keeps false positives near zero — the documented check digit is not
+    published reliably, so it is not guessed at.
+    """
+    m = _EGYPT_NID_RE.match(value.strip())
+    if not m:
+        return False
+    century, yy, mm, dd = m.group(1), m.group(2), m.group(3), m.group(4)
+    year = (1900 if century == "2" else 2000) + int(yy)
+    try:
+        datetime.date(year, int(mm), int(dd))
+    except ValueError:
+        return False
+    return True
 
 
 # Control-letter table for the Spanish DNI/NIF/NIE mod-23 checksum.

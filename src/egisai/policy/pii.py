@@ -54,7 +54,11 @@ from egisai.policy import (
 )
 from egisai.policy._pii_helpers import (
     is_reserved_email_domain,
+    is_valid_egypt_nid,
+    is_valid_intl_phone,
+    is_valid_saudi_id,
     is_valid_spanish_nif,
+    is_valid_uae_eid,
     luhn_check,
     shannon_entropy,
     word_run_to_digits,
@@ -254,19 +258,75 @@ def _log_remote_pii_failure(op: str, exc: BaseException) -> None:
 
 
 def _normalize_for_pii(text: str) -> str:
-    """NFKC-normalise so non-ASCII digit scripts collapse to ASCII.
+    """Fold non-ASCII digits to ASCII so every detector sees one script.
 
-    Without this, ``\\d`` regex matches but downstream ``int()``
-    validation raises on fullwidth / Arabic-Indic / Devanagari
-    codepoints. Per security-and-compliance.mdc rule 3: detection
-    must run on NFKC-normalised text.
+    ``NFKC`` alone is **not** enough, which this function claimed for a
+    long time and was wrong about. Unicode's compatibility decomposition
+    is deliberately conservative for digits: it folds fullwidth
+    (``０１２``) to ASCII, but leaves Arabic-Indic (``٠١٢``), Extended
+    Arabic-Indic (``۰۱۲``) and Devanagari (``०१२``) untouched, because
+    those are not compatibility variants — they are distinct scripts.
+    The consequence was total: a Saudi Iqama written ``١٠٢٣٤٥٦٧٨٩``
+    matched no national-ID pattern at all, while the same number in ASCII
+    matched. Every Arabic-digit identifier in Arabic prose was invisible.
+
+    So the fold is explicit. Each of the three digit runs is a contiguous
+    block of ten codepoints, so the map is exact rather than heuristic,
+    and it is applied *after* NFKC so fullwidth is already handled.
+
+    Security context: per security-and-compliance.mdc rule 3, detection
+    must not be language-biased, and normalization happens before regex
+    so ``int()`` on a capture group can never see a non-ASCII codepoint.
     """
     if not text:
         return text
     try:
-        return unicodedata.normalize("NFKC", text)
+        folded = unicodedata.normalize("NFKC", text)
     except Exception:  # pragma: no cover
-        return text
+        folded = text
+    if folded.isascii():
+        # The overwhelmingly common case: nothing to do, and avoiding a
+        # per-character pass here keeps the hot path cheap.
+        return folded
+    # The cross-script digit fold is part of the Arabic support added in
+    # this round, so it sits behind the same switch as the Arabic
+    # injection patterns. With it off, non-ASCII digits stay as they are
+    # and the previous behaviour is restored exactly.
+    try:
+        from egisai.policy.injection import round2_enabled
+
+        if not round2_enabled():
+            return folded
+    except Exception:  # noqa: BLE001 — fold rather than fail closed on a flag
+        pass
+    return folded.translate(_DIGIT_FOLD)
+
+#: Non-ASCII decimal-digit runs mapped onto ASCII. Built declaratively so
+#: the ranges are auditable: N consecutive codepoints starting at
+#: ``start`` are the digits 0..9 of that script.
+_DIGIT_SCRIPTS: tuple[int, ...] = (
+    0x0660,  # Arabic-Indic                ٠١٢٣٤٥٦٧٨٩
+    0x06F0,  # Extended Arabic-Indic (Fa)  ۰۱۲۳۴۵۶۷۸۹
+    0x0966,  # Devanagari                  ०१२३४५६७८९
+    0x09E6,  # Bengali                     ০১২৩৪৫৬৭৮৯
+    0x0A66,  # Gurmukhi                    ੦੧੨੩੪੫੬੭੮੯
+    0x0AE6,  # Gujarati                    ૦૧૨૩૪૫૬૭૮૯
+    0x0B66,  # Oriya                       ୦୧୨୩୪୫୬୭୮୯
+    0x0BE6,  # Tamil                       ௦௧௨௩௪௫௬௭௮௯
+    0x0C66,  # Telugu                      ౦౧౨౩౪౫౬౭౮౯
+    0x0CE6,  # Kannada                     ೦೧೨೩೪೫೬೭೮೯
+    0x0D66,  # Malayalam                   ൦൧൨൩൪൫൬൭൮൯
+    0x0E50,  # Thai                        ๐๑๒๓๔๕๖๗๘๙
+    0x0ED0,  # Lao                         ໐໑໒໓໔໕໖໗໘໙
+    0x0F20,  # Tibetan                     ༠༡༢༣༤༥༦༧༨༩
+    0x1040,  # Myanmar                     ၀၁၂၃၄၅၆၇၈၉
+    0x17E0,  # Khmer                       ០១២៣៤៥៦៧៨៩
+    0xFF10,  # Fullwidth (NFKC handles it; kept for completeness)
+)
+
+_DIGIT_FOLD: dict[int, int] = {
+    start + d: ord("0") + d for start in _DIGIT_SCRIPTS for d in range(10)
+}
 
 
 def _resolve_types(
@@ -1492,16 +1552,113 @@ _PHONE_RE = re.compile(
     r"\(?\d{3}\)?[\s\-.]?\d{3}[\s\-.]?\d{4}"
     r"(?!\d)"
 )
+#: Any international number: a ``+`` country code, then digits with
+#: optional separators. The US shape above is anchored on ``+1`` and one
+#: grouping pattern, so ``+34 623 249 797`` matched nothing in the cold
+#: tier while the warm tier's `EgisPhoneRecognizer` (which uses this
+#: shape) caught it. `_is_valid_intl_phone` is the real check; this is
+#: only the pre-filter.
+_INTL_PHONE_RE = re.compile(r"\+\d[\d\s().\-]{7,20}\d")
+#: Gulf / Egyptian mobile numbers with an international prefix.
+#:
+#: The US shape above cannot match these: they use no separators and have
+#: a different digit count, so `+966501234567` fell through entirely —
+#: which is why an Arabic phone number in an Arabic sentence was not
+#: masked. Requiring the `+` country code is what keeps this from firing
+#: on order numbers: a bare digit run is not a phone.
+#:
+#: Digit counts, which is where the first version of this pattern was
+#: wrong (it demanded one digit too many for Saudi and matched nothing):
+#:
+#: ===========  ==========  =====================================
+#: country      prefix      national number
+#: ===========  ==========  =====================================
+#: Saudi        +966        9 digits, mobile starts 5  -> 966 + 9
+#: UAE          +971        9 digits, mobile starts 5  -> 971 + 9
+#: Egypt        +20         10 digits, mobile starts 1 -> 20 + 10
+#: Qatar        +974        8 digits
+#: Kuwait       +965        8 digits
+#: Bahrain      +973        8 digits
+#: Oman         +968        8 digits
+#: Jordan       +962        9 digits
+#: ===========  ==========  =====================================
+#:
+#: Arabic-Indic digits need no separate branch: the text is folded to
+#: ASCII before any detector runs.
+_GULF_PHONE_RE = re.compile(
+    r"(?<!\d)\+(?:"
+    # GCC 9-digit mobiles (SA/UAE start 5, JO starts 7).
+    r"(?:966|971)5\d{8}"
+    r"|9627\d{8}"
+    # GCC 8-digit national numbers.
+    r"|(?:974|973|968|965)\d{8}"
+    # Egypt: 10-digit national number starting 1.
+    r"|20\d{10}"
+    r")(?!\d)"
+)
 _IBAN_RE = re.compile(
     r"\b([A-Z]{2}\d{2}[\s]?[\dA-Z]{4}[\s]?(?:[\dA-Z]{4}[\s]?){1,7}[\dA-Z]{1,4})\b"
 )
-# Spanish DNI / NIF / NIE. The regex is broad; ``is_valid_spanish_nif``
-# does the mod-23 control-letter check so a random ``\d{8}[A-Z]`` run
+# Spanish DNI / NIF / NIE. The regex is broad; ``is_valid_spanish_nif``# does the mod-23 control-letter check so a random ``\d{8}[A-Z]`` run
 # is rejected ~22/23 of the time. Mirrors the Presidio-side
 # ``SpanishNifRecognizer`` so detection is identical warm or cold.
 _ES_NIF_RE = re.compile(r"\b(?:[XYZ]\d{7}|\d{8})[A-Z]\b", re.IGNORECASE)
-_KEY_RE = re.compile(
-    r"(?:"
+
+# ── Gulf / Arabic national identifiers ─────────────────────────────
+#
+# Recognised in both scripts. The text handed here has already been
+# digit-folded by ``_normalize_for_pii`` (Arabic-Indic ٠-٩ and friends
+# become ASCII), so one ASCII-only matcher covers Arabic and English
+# carriers alike.
+#
+# Each pattern is deliberately *narrower* than a bare digit run — the
+# validator does the real work, and these bounds exist so the validator
+# is only asked the question it can answer precisely.
+_SAUDI_ID_RE = re.compile(r"\b[12]\d{9}\b")
+_UAE_EID_RE = re.compile(r"\b784[- ]?\d{4}[- ]?\d{7}[- ]?\d\b")
+_EGYPT_NID_RE = re.compile(r"\b[23]\d{13}\b")
+
+
+def _gulf_id_match(raw: str) -> str | None:
+    """Which Gulf identifier ``raw`` is, or ``None``.
+
+    Returns the *canonical type id* used in audit records. Ordered
+    most-specific first: the UAE pattern includes hyphens and a fixed
+    prefix, so it cannot collide with the others, but checking it first
+    also keeps a 15-digit UAE number from being probed as a 10- or
+    14-digit ID.
+    """
+    if is_valid_uae_eid(raw):
+        return "national_id"
+    if is_valid_saudi_id(raw):
+        return "national_id"
+    if is_valid_egypt_nid(raw):
+        return "national_id"
+    return None
+
+
+def _gulf_ids_enabled() -> bool:
+    """Whether the Gulf/Arabic recognizers run.
+
+    Same switch as the Arabic injection patterns: these are new
+    detectors, so an operator who reverts this round must get the
+    previous behaviour — which was "no Gulf national-ID detection at
+    all" — rather than a half-reverted state.
+    """
+    try:
+        from egisai.policy.injection import round2_enabled
+
+        return round2_enabled()
+    except Exception:  # noqa: BLE001 — never take detection down over a flag
+        return True
+
+#: Google API keys: a fixed `AIza` prefix and a 35-character body, with no
+#: separator between them. Kept out of `_KEY_RE` because that pattern is
+#: compiled once at import and this addition must honour the round-2
+#: switch, which is read per call.
+_AIZA_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")
+
+_KEY_RE = re.compile(    r"(?:"
     # ── AWS access-key IDs ───────────────────────────────────────────
     # Their own branch because the *total* length is fixed at 20
     # characters (a 4-char prefix plus a 16-char body), which is shorter
@@ -1665,6 +1822,30 @@ def _scan_with_fallback(
                     method="es_nif_mod23",
                 )
             )
+        # Gulf identifiers. Their validators are strong enough to stand
+        # without a context keyword (a Luhn-valid 10-digit `1…`/`2…`
+        # number, a `784` Emirates ID, a 14-digit number with a real
+        # birth date), so an ID in a bare Arabic sentence is caught —
+        # which is the whole point, since Arabic prose rarely says
+        # "national id" in English.
+        gulf_enabled = _gulf_ids_enabled()
+        for pattern, method in (
+            (_UAE_EID_RE, "uae_eid_luhn"),
+            (_SAUDI_ID_RE, "saudi_iqama_luhn"),
+            (_EGYPT_NID_RE, "eg_nid_date"),
+        ) if gulf_enabled else ():
+            for m in pattern.finditer(text):
+                raw = m.group()
+                if _gulf_id_match(raw) is None:
+                    continue
+                findings.append(
+                    PIIFinding(
+                        type="national_id",
+                        value_redacted="***" + raw[-1],
+                        confidence=0.9,
+                        method=method,
+                    )
+                )
     if wants("email"):
         for m in _EMAIL_RE.finditer(text):
             raw = m.group()
@@ -1682,12 +1863,35 @@ def _scan_with_fallback(
                     method="structural",
                 )
             )
-    if wants("phone"):
+    if wants("phone") and _gulf_ids_enabled():
+        for m in _INTL_PHONE_RE.finditer(text):
+            raw = m.group()
+            if not is_valid_intl_phone(raw):
+                continue
+            digits = re.sub(r"\D", "", raw)
+            findings.append(
+                PIIFinding(
+                    type="phone",
+                    value_redacted="+" + digits[:2] + " *** " + digits[-4:],
+                    confidence=0.9,
+                    method="intl_e164",
+                )
+            )
         for m in _PHONE_RE.finditer(text):
             digits = re.sub(r"\D", "", m.group())
             if len(digits) < 10 or len(digits) > 11:
                 continue
             conf = 0.55 + _context_boost(text, m.start(), m.end(), "phone")
+            # An explicit international dialling prefix is its own
+            # evidence, and the *warm* tier already treats it as such
+            # (`EgisPhoneRecognizer` scores a `+`-prefixed number 0.95
+            # after `phonenumbers` validates it). Requiring a nearby
+            # context word here made the cold tier drop numbers the warm
+            # tier caught — "+34 623 249 797" alone was invisible with
+            # the analyzer cold and masked with it warm. Same detector,
+            # two answers, depending only on load order.
+            if m.group().lstrip().startswith("+"):
+                conf = max(conf, 0.9)
             if conf < 0.65:
                 continue
             findings.append(
@@ -1696,6 +1900,21 @@ def _scan_with_fallback(
                     value_redacted="(***) ***-" + digits[-4:],
                     confidence=min(1.0, conf),
                     method="pattern+context",
+                )
+            )
+        # Gulf / Egyptian mobiles. No context keyword required: the `+`
+        # country code is itself the evidence, and Arabic sentences put
+        # the number next to Arabic words that no English keyword list
+        # would match ("اتصل بي على" = "call me on").
+        for m in (_GULF_PHONE_RE.finditer(text)
+                  if _gulf_ids_enabled() else ()):
+            digits = re.sub(r"\D", "", m.group())
+            findings.append(
+                PIIFinding(
+                    type="phone",
+                    value_redacted="+" + digits[:3] + " *** " + digits[-4:],
+                    confidence=0.9,
+                    method="gulf_msisdn",
                 )
             )
     if wants("ssn") or wants("credit_card"):
@@ -1725,6 +1944,25 @@ def _scan_with_fallback(
                 )
     if wants("api_key"):
         seen: set[tuple[int, int]] = set()
+        # Google API keys have a fixed `AIza` prefix and no separator, so
+        # they live in their own pattern rather than the shared prefix
+        # alternation — `_KEY_RE` is compiled once at import, and making
+        # it conditional would put the kill switch in the wrong place.
+        # Gated here instead, which is where every other this-round
+        # addition is decided.
+        if _gulf_ids_enabled():
+            for m in _AIZA_RE.finditer(text):
+                if shannon_entropy(m.group()) < 3.5:
+                    continue
+                seen.add((m.start(), m.end()))
+                findings.append(
+                    PIIFinding(
+                        type="api_key",
+                        value_redacted="AIza***" + m.group()[-4:],
+                        confidence=0.95,
+                        method="google_api_key",
+                    )
+                )
         for m in _KEY_RE.finditer(text):
             raw = m.group()
             entropy = shannon_entropy(raw)
@@ -1845,6 +2083,20 @@ def _sanitize_with_fallback(
             _bump("national_id", rendered)
             return rendered
         text = _ES_NIF_RE.sub(_nif_repl, text)
+        # Gulf identifiers, same treatment as above. Order matters only
+        # for readability — the three patterns cannot overlap.
+        gulf_patterns = (
+            (_UAE_EID_RE, _SAUDI_ID_RE, _EGYPT_NID_RE)
+            if _gulf_ids_enabled() else ()
+        )
+        for pattern in gulf_patterns:
+            def _gulf_repl(m: re.Match[str]) -> str:
+                if _gulf_id_match(m.group(0)) is None:
+                    return m.group(0)
+                rendered = _WORD_PLACEHOLDERS["national_id"]
+                _bump("national_id", rendered)
+                return rendered
+            text = pattern.sub(_gulf_repl, text)
 
     if wants("email"):
         def _email_repl(m: re.Match[str]) -> str:
@@ -1865,6 +2117,9 @@ def _sanitize_with_fallback(
             if len(digits) < 10 or len(digits) > 11:
                 return raw
             conf = 0.55 + _context_boost(text, m.start(), m.end(), "phone")
+            # Must match the detection path exactly — see the note there.
+            if raw.lstrip().startswith("+"):
+                conf = max(conf, 0.9)
             if conf < 0.65:
                 return raw
             rendered = re.sub(r"\d", mask_char, raw)
@@ -1872,7 +2127,23 @@ def _sanitize_with_fallback(
             return rendered
         text = _PHONE_RE.sub(_phone_repl, text)
 
+        def _gulf_phone_repl(m: re.Match[str]) -> str:
+            rendered = re.sub(r"\d", mask_char, m.group(0))
+            _bump("phone", rendered)
+            return rendered
+        if _gulf_ids_enabled():
+            text = _GULF_PHONE_RE.sub(_gulf_phone_repl, text)
+
     if wants("api_key"):
+        if _gulf_ids_enabled():
+            def _aiza_repl(m: re.Match[str]) -> str:
+                if shannon_entropy(m.group(0)) < 3.5:
+                    return m.group(0)
+                rendered = _WORD_PLACEHOLDERS["api_key"]
+                _bump("api_key", rendered)
+                return rendered
+            text = _AIZA_RE.sub(_aiza_repl, text)
+
         def _key_repl(m: re.Match[str]) -> str:
             raw = m.group(0)
             if shannon_entropy(raw) < 3.5:
@@ -1943,6 +2214,18 @@ def _label_redact_with_fallback(
                 return m.group(0)
             return _label_for("national_id")
         text = _ES_NIF_RE.sub(_nif_repl, text)
+        # Gulf identifiers — see the sanitize path above for why these
+        # stand without a context keyword.
+        gulf_patterns = (
+            (_UAE_EID_RE, _SAUDI_ID_RE, _EGYPT_NID_RE)
+            if _gulf_ids_enabled() else ()
+        )
+        for pattern in gulf_patterns:
+            def _gulf_repl(m: re.Match[str]) -> str:
+                if _gulf_id_match(m.group(0)) is None:
+                    return m.group(0)
+                return _label_for("national_id")
+            text = pattern.sub(_gulf_repl, text)
 
     if wants("email"):
         def _email_repl(m: re.Match[str]) -> str:
@@ -1963,7 +2246,19 @@ def _label_redact_with_fallback(
             return _label_for("phone")
         text = _PHONE_RE.sub(_phone_repl, text)
 
+        def _gulf_phone_repl(m: re.Match[str]) -> str:
+            return _label_for("phone")
+        if _gulf_ids_enabled():
+            text = _GULF_PHONE_RE.sub(_gulf_phone_repl, text)
+
     if wants("api_key"):
+        if _gulf_ids_enabled():
+            def _aiza_repl(m: re.Match[str]) -> str:
+                if shannon_entropy(m.group(0)) < 3.5:
+                    return m.group(0)
+                return _label_for("api_key")
+            text = _AIZA_RE.sub(_aiza_repl, text)
+
         def _key_repl(m: re.Match[str]) -> str:
             raw = m.group(0)
             if shannon_entropy(raw) < 3.5:

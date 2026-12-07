@@ -49,7 +49,11 @@ from presidio_analyzer.nlp_engine import NlpArtifacts
 from egisai.policy import _pii_eu
 from egisai.policy._pii_helpers import (
     is_reserved_email_domain,  # noqa: F401 — re-exported for callers
+    is_valid_egypt_nid,
+    is_valid_intl_phone,
+    is_valid_saudi_id,
     is_valid_spanish_nif,
+    is_valid_uae_eid,
     luhn_check,
     shannon_entropy,
     word_run_to_digits,
@@ -608,10 +612,39 @@ _IBAN_COMPACT_RE = re.compile(
     r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,28}(?![A-Za-z0-9])", re.IGNORECASE
 )
 _IBAN_SPACED_RE = re.compile(
-    r"\b[A-Z]{2}\d{2}(?:[ ][A-Z0-9]{4}){2,7}(?:[ ][A-Z0-9]{1,3})?"
+    # Deliberately permissive; `_iban_spaced_candidates` below does the
+    # narrowing.
+    #
+    # A tight regex cannot express this: the final group of a spaced IBAN
+    # is 1–4 characters *and* may be followed by ordinary prose, and with
+    # `IGNORECASE` a tail like " from" is indistinguishable from a real
+    # 4-character group. A tighter quantifier still captured
+    # "NL49 ABNA 9783 3219 from", which then fails mod-97 and drops the
+    # IBAN entirely — a valid identifier inside an English sentence was
+    # missed while the same identifier alone was found.
+    #
+    # So the match is taken maximally and the validator is asked about
+    # progressively shorter prefixes. Mod-97 is decisive: a real IBAN
+    # checks out and "…from" does not.
+    r"\b[A-Z]{2}\d{2}(?:[ ][A-Z0-9]{2,4}){2,8}(?:[ ][A-Z0-9])?"
     r"(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+
+
+def _iban_spaced_candidates(match: str) -> list[str]:
+    """Progressively shorter prefixes of a spaced-IBAN match.
+
+    Longest first, so the first one that passes mod-97 is the answer. A
+    spaced IBAN is the country code plus 2–8 groups; walking the groups
+    from the end covers every legal length without guessing.
+    """
+    parts = match.split(" ")
+    out: list[str] = []
+    # A spaced IBAN has at least four groups (CCkk GGGG GGGG …).
+    for end in range(len(parts), 3, -1):
+        out.append(" ".join(parts[:end]))
+    return out
 _IBAN_PATTERNS = (_IBAN_COMPACT_RE, _IBAN_SPACED_RE)
 
 
@@ -650,6 +683,27 @@ class EgisIbanRecognizer(PatternRecognizer):
         )
 
     def validate_result(self, pattern_text: str) -> bool:
+        # A spaced match may have swallowed the prose that follows the
+        # IBAN ("… 3219 from the"). Ask the validator about progressively
+        # shorter prefixes and accept if any is a real IBAN, so a valid
+        # identifier inside a sentence is not dropped for want of one
+        # trailing word.
+        #
+        # Gated on the round-2 switch like every other change this round.
+        # This is a *correction* rather than an addition — the previous
+        # behaviour silently dropped a valid IBAN inside prose — but the
+        # switch's contract is "off restores the previous behaviour
+        # exactly", and a bug fix is still a behaviour change.
+        try:
+            from egisai.policy.injection import round2_enabled
+
+            enabled = round2_enabled()
+        except Exception:  # noqa: BLE001 — a flag read must not break detection
+            enabled = True
+        if enabled and " " in pattern_text:
+            return any(
+                _looks_like_iban(c) for c in _iban_spaced_candidates(pattern_text)
+            )
         return _looks_like_iban(pattern_text)
 
     def invalidate_result(self, pattern_text: str) -> bool:
@@ -719,32 +773,11 @@ class EgisPhoneRecognizer(PatternRecognizer):
         )
 
     def validate_result(self, pattern_text: str) -> bool:
-        return _is_valid_intl_phone(pattern_text)
+        return is_valid_intl_phone(pattern_text)
 
     def invalidate_result(self, pattern_text: str) -> bool:
         # A run that ``phonenumbers`` cannot parse is not a phone.
-        return not _is_valid_intl_phone(pattern_text)
-
-
-def _is_valid_intl_phone(raw: str) -> bool:
-    """True when ``phonenumbers`` accepts ``raw`` as a real number.
-
-    Best-effort and never raises: if the dependency is missing or the
-    library rejects the input, the answer is ``False`` and the span is
-    dropped, which is the conservative direction for a detector that
-    would otherwise mask a 0.4-confidence guess.
-    """
-    try:
-        import phonenumbers
-    except Exception:  # noqa: BLE001 — optional at runtime
-        return False
-    try:
-        for match in phonenumbers.PhoneNumberMatcher(raw, None):
-            if phonenumbers.is_valid_number(match.number):
-                return True
-    except Exception:  # noqa: BLE001
-        return False
-    return False
+        return not is_valid_intl_phone(pattern_text)
 
 
 #: Passport-shaped tokens: one or two letters then six to eight digits, or
@@ -895,6 +928,79 @@ class SpanishNifRecognizer(PatternRecognizer):
 
     def validate_result(self, pattern_text: str) -> bool:
         return is_valid_spanish_nif(pattern_text)
+
+
+# ── Gulf / Arabic national identifiers ──────────────────────────────
+#
+# The same gap the Spanish recognizer above closes, for the Gulf. Our
+# analyzer runs the English engine, so Presidio's country recognizers for
+# SA/AE/EG never load. Three shapes, each with a real validator; the
+# digits arrive ASCII-folded because ``_normalize_for_pii`` runs first.
+#
+# Without these, detection worked on the *cold* regex path and returned
+# nothing once the Presidio analyzer was warm — which is exactly the
+# state a benchmark run is in, so the gap only appeared in full runs and
+# looked like "Arabic PII is not detected at all".
+
+
+class SaudiIdRecognizer(PatternRecognizer):
+    """Saudi National ID / Iqama: 10 digits, Luhn-checked, 1/2 prefix."""
+
+    _RE = re.compile(r"\b[12]\d{9}\b")
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entity="EGIS_SA_ID",
+            name="EgisSaudiIdRecognizer",
+            supported_language="en",
+            patterns=[
+                Pattern(name="saudi_iqama", regex=self._RE.pattern, score=0.3)
+            ],
+            context=["هوية", "إقامة", "اقامة", "iqama", "national id"],
+        )
+
+    def validate_result(self, pattern_text: str) -> bool:
+        return is_valid_saudi_id(pattern_text)
+
+
+class UaeEidRecognizer(PatternRecognizer):
+    """UAE Emirates ID: ``784-YYYY-NNNNNNN-C``, structural + Luhn."""
+
+    _RE = re.compile(r"\b784[- ]?\d{4}[- ]?\d{7}[- ]?\d\b")
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entity="EGIS_AE_EID",
+            name="EgisUaeEidRecognizer",
+            supported_language="en",
+            patterns=[
+                Pattern(name="uae_eid", regex=self._RE.pattern, score=0.3)
+            ],
+            context=["هوية", "إمارات", "امارات", "emirates id"],
+        )
+
+    def validate_result(self, pattern_text: str) -> bool:
+        return is_valid_uae_eid(pattern_text)
+
+
+class EgyptNidRecognizer(PatternRecognizer):
+    """Egyptian National ID: 14 digits with a real embedded birth date."""
+
+    _RE = re.compile(r"\b[23]\d{13}\b")
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entity="EGIS_EG_NID",
+            name="EgisEgyptNidRecognizer",
+            supported_language="en",
+            patterns=[
+                Pattern(name="eg_nid", regex=self._RE.pattern, score=0.3)
+            ],
+            context=["قومي", "هوية", "national id", "egypt"],
+        )
+
+    def validate_result(self, pattern_text: str) -> bool:
+        return is_valid_egypt_nid(pattern_text)
 
 
 # ── European national-identifier recognizers ────────────────────────
@@ -1323,7 +1429,7 @@ def register_custom_recognizers(registry) -> None:  # type: ignore[no-untyped-de
     """
     existing_names = {getattr(r, "name", "") for r in registry.recognizers}
 
-    custom_recognizers = (
+    custom_recognizers: tuple[EntityRecognizer, ...] = (
         ApiKeyRecognizer(),
         StructuralSsnRecognizer(),
         PasswordRecognizer(),
@@ -1336,6 +1442,23 @@ def register_custom_recognizers(registry) -> None:  # type: ignore[no-untyped-de
         EgisPhoneRecognizer(),
         EuNationalIdRecognizer(),
     )
+    # Arabic identifiers are added only when this round's detection tier
+    # is enabled. Registering them unconditionally made the kill switch a
+    # half-revert: the regex path was gated, the Presidio path was not, so
+    # `EGISAI_DETECTION_ROUND2=0` still masked a Saudi ID once the analyzer
+    # was warm.
+    #
+    # Scope, stated plainly: this registry is built once per analyzer
+    # instance, so the switch takes effect here at the next construction
+    # (process start, or the first warm-up). The regex tier responds
+    # per-call. A kill switch with a documented boundary is honest; one
+    # that claims to be instant in both tiers and is not, is not.
+    if gulf_recognizers_enabled():
+        custom_recognizers = custom_recognizers + (
+            SaudiIdRecognizer(),
+            UaeEidRecognizer(),
+            EgyptNidRecognizer(),
+        )
     for rec in custom_recognizers:
         # ``rec.name`` is set by Presidio's ``EntityRecognizer.__init__``
         # but its base class doesn't annotate the attribute, so mypy
@@ -1379,6 +1502,21 @@ _EXTRA_LICENSE_CONTEXT = (
     "drivers",
     "driver's",
 )
+
+
+def gulf_recognizers_enabled() -> bool:
+    """Whether the Gulf/Arabic Presidio recognizers are registered.
+
+    Read at analyzer-construction time. Kept as a named function so a
+    test can assert the gate without building an analyzer, and so the
+    one place the switch is consulted is obvious.
+    """
+    try:
+        from egisai.policy.injection import round2_enabled
+
+        return round2_enabled()
+    except Exception:  # noqa: BLE001 — a flag read must not break detection
+        return True
 
 
 def _install_widened_license_recognizer(registry) -> None:  # type: ignore[no-untyped-def]
