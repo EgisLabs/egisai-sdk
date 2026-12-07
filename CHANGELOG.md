@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.93.0] — 2026-12-07
+
+### Fixed
+
+- **A keyword in a tool's arguments is no longer treated as a query.**
+  `deny_db_query`'s verb axis was a bare `\bDELETE\b` search over every
+  tool call's arguments, so a read-only security audit of a Java
+  checkout was refused as a destructive database operation — its
+  *grep pattern* contained the word. A shipped verb now has to open an
+  actual statement (`DELETE FROM <object>`, `DROP TABLE <object>`,
+  `ALTER TABLE <object>`, `GRANT … ON <object>`), and arguments sitting
+  under a data-shaped field (`pattern`, `content`, `filePath`, `text`,
+  …) are not treated as executable SQL. Statements an operator's own
+  added verb names still match on the bare keyword. Wildcard grant
+  targets (`GRANT ALL ON *.*`) are matched — the object class accepts
+  `*`, so the most common privilege escalation is not missed.
+- **`deny_db_query`, `deny_bash_command`, `deny_tool_call` and
+  `deny_financial_action` read both tool-call argument shapes.** They
+  read only `tool_call["arguments"]`, but the Claude Agent SDK
+  `PreToolUse` hook and `mcp_client` supply
+  `{"name": …, "input": <dict>}`. On those two paths every
+  argument-based axis evaluated as "no arguments" and **allowed** —
+  including a real `DROP TABLE`, `rm -rf /`, or an over-threshold
+  transfer. All five evaluators now normalize through one helper.
+- **The refusal message names what fired.** `config.message` replaced
+  the engine's detail entirely, so an audit row could not distinguish a
+  real `DROP TABLE` from a filename. The operator's sentence now leads
+  and the specific operation, table and tool follow in parentheses.
+
+### Changed
+
+- **`deny_db_query`'s shipped policy-library rule no longer carries
+  two dead `query_patterns`.** Both were `$`-anchored, but that axis
+  is evaluated against a call's raw argument blob — which for a parsed
+  call ends with `"}`, so neither could ever match. Everything they
+  were meant to catch is covered by `DELETE` in `dangerous_operations`,
+  which now requires the statement shape. Existing rules that still
+  carry the old patterns keep working unchanged; the axis itself is
+  untouched.
+
+---
+
 ## [0.92.1] — 2026-12-06
 
 ### Fixed
