@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.94.3] — 2026-12-08
+
+### Performance
+
+- **The PII NER pass is no longer run twice on a `sanitize` verdict.**
+  A `pii_scan` rule with `action="sanitize"` used to run the expensive
+  spaCy forward pass once to *detect* (full recognizer set) and again to
+  *apply masks* (narrow entity subset) — two cache-missing passes,
+  because the analysis cache keys on the entity scope. Both passes (plus
+  the audit `label_redact` pass and every separate `pii_scan` rule on one
+  text) now share a single `entities=None` analysis; egisai already
+  resolves overlaps and filters to each caller's types *after* the
+  analyzer returns, so findings and masks are **byte-identical** —
+  verified to 0 diffs across the benchmark corpus and unchanged frozen
+  catch / wrong-block. Measured on the in-process decision engine
+  (unfiltered `pii_scan`, novel text): input p50 **14.5 → 8.3 ms
+  (−43 %)**, p95 **16.4 → 9.5 ms (−42 %)**. `EGISAI_POLICY_SNAPSHOT=0`
+  restores the per-subset passes as the rollback lever.
+
+### Added
+
+- **Per-detector analyzer timing hook** (`_pii_analysis_cache.`
+  `start_detector_capture` / `stop_detector_capture`). Accumulates the
+  spaCy NER pass vs the regex-only (blank-pipeline) pass wall-clock ms +
+  call counts for the current context — numbers only, never text or a
+  span value. Powers the per-detector `Server-Timing` breakdown on
+  `POST /v1/sdk/decision`.
+
 ## [0.94.2] — 2026-12-08
 
 ### Changed

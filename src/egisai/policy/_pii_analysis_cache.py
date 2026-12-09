@@ -105,6 +105,7 @@ ceiling described above).
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import inspect
 import logging
@@ -127,7 +128,9 @@ __all__ = [
     "parallel_workers",
     "set_engine_fingerprint",
     "set_span_store",
+    "start_detector_capture",
     "stats",
+    "stop_detector_capture",
 ]
 
 LOGGER = logging.getLogger("egisai.policy.pii_cache")
@@ -137,6 +140,64 @@ LOGGER = logging.getLogger("egisai.policy.pii_cache")
 #: slower than 4. Also bounds thread creation inside SDK host
 #: processes, which did not ask us for a large pool.
 _MAX_PARALLEL_WORKERS = 4
+
+
+# ── Per-evaluation detector timing (opt-in, no PII) ────────────────────
+#
+# :func:`_analyze` is the single place the spaCy/Presidio pass actually
+# runs, so it is also the single place that can attribute wall-clock time
+# to the "NER" detector vs the cheap "regex-only" (blank-pipeline) pass.
+# A caller that wants the breakdown (today: the ``/v1/sdk/decision``
+# Server-Timing header) sets a fresh mutable accumulator on this
+# ContextVar before evaluation and reads it after. The accumulator holds
+# only cumulative milliseconds + call counts — never text, never a span.
+#
+# Cross-thread: the backend runs the engine via ``governance_offload``,
+# which hands the worker a ``copy_context()`` that SHARES this dict by
+# reference (same mechanism the judge-budget / token accumulators use),
+# so a pass that runs on the governance worker thread still lands in the
+# caller's dict. Passes that run on the chunk pool's own child threads
+# (only long, chunked documents) start from an empty context and are not
+# attributed — the hot, non-chunked decision path is fully covered.
+_detector_sink: contextvars.ContextVar[dict[str, float] | None] = (
+    contextvars.ContextVar("egisai_pii_detector_sink", default=None)
+)
+
+
+def start_detector_capture() -> dict[str, float]:
+    """Begin accumulating per-detector timings on the current context.
+
+    Returns the mutable accumulator; the caller reads it after the
+    evaluation completes. Keys: ``pii_ner_ms`` / ``pii_ner_calls``
+    (full spaCy pass) and ``pii_regex_ms`` / ``pii_regex_calls``
+    (blank-pipeline, regex-only pass). Numbers only — no PII.
+    """
+    sink: dict[str, float] = {
+        "pii_ner_ms": 0.0,
+        "pii_ner_calls": 0.0,
+        "pii_regex_ms": 0.0,
+        "pii_regex_calls": 0.0,
+    }
+    _detector_sink.set(sink)
+    return sink
+
+
+def stop_detector_capture() -> None:
+    """Clear the detector accumulator for the current context."""
+    _detector_sink.set(None)
+
+
+def _record_pass_timing(need_ner: bool, elapsed_ms: float) -> None:
+    """Attribute one analyzer pass to the ner / regex detector bucket."""
+    sink = _detector_sink.get()
+    if sink is None:
+        return
+    if need_ner:
+        sink["pii_ner_ms"] += elapsed_ms
+        sink["pii_ner_calls"] += 1.0
+    else:
+        sink["pii_regex_ms"] += elapsed_ms
+        sink["pii_regex_calls"] += 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -577,6 +638,7 @@ def _analyze(
     unscanned text through a ``pii_scan`` policy, which is the one
     thing this engine must never do (security-and-compliance rule 4).
     """
+    _started = time.perf_counter()
     with _get_gate():
         # Keep the decision trace long enough to see whether nearby
         # words supported the hit. The trace is reduced to a bool below
@@ -587,6 +649,7 @@ def _analyze(
                 analyzer, text=text, entities=entities, need_ner=need_ner
             )
         )
+    _record_pass_timing(need_ner, (time.perf_counter() - _started) * 1000.0)
     return tuple(
         Span(
             entity_type=r.entity_type,
