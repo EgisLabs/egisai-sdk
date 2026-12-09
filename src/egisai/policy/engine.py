@@ -913,7 +913,29 @@ def evaluate_policies(
         )
 
     text_for_phase2 = context.prompt_text
-    if phase1_matches.has_sanitize:
+    # Only produce the PII-masked copy when a Phase 2 consumer will
+    # actually READ it: a ``semantic_guard`` judge, or the prompt-
+    # injection smart tier (which inspects the text only when an
+    # ``injection_blocker`` is wired AND an ``injection_scan`` rule is in
+    # scope). With neither — the common ``pii_scan``-sanitize-only policy
+    # set — this masking pass is wasted: its result is discarded because
+    # the prompt the model actually receives is masked separately by the
+    # caller's finalize step, not by this local copy. When the engine's
+    # PII is offloaded to the NER worker that waste is a whole network
+    # round trip per call. Skipping it changes NO verdict — the sanitize
+    # verdict and its types come from ``phase1_matches`` above, not from
+    # this text — and it never weakens the Phase-1-before-Phase-2
+    # contract (security-and-compliance.mdc §2): whenever Phase 2 does
+    # read the text, the ``and _phase2_reads_text`` branch still masks it
+    # first. ``_collect_injection_escalation`` with no injection rule
+    # returns before touching ``text`` (and with no blocker reads only
+    # its truthiness, unchanged by masking), so the raw copy is never
+    # exposed.
+    _phase2_reads_text = bool(phase2) or (
+        injection_blocker is not None
+        and any(p.type == "injection_scan" for p in request_side)
+    )
+    if phase1_matches.has_sanitize and _phase2_reads_text:
         text_for_phase2, _ = pii_scanner.sanitize(
             text_for_phase2,
             types=phase1_matches.sanitize_types or None,
@@ -3690,6 +3712,12 @@ def _scan_pii_blocks(text: str, types: set[str] | None) -> list:
         _block_memo.enabled()
         and not pii_scanner.has_custom_patterns()
         and pii_scanner.analyzer_warm() is False
+        # With offload on, one remote analyzer pass is shared across
+        # scan + sanitize + label_redact for the whole text (see
+        # ``pii.analyze_spans``). Decomposing into blocks here would turn
+        # that single round trip into one per block — the opposite of the
+        # goal — so route the whole text straight through.
+        and pii_scanner.get_remote_engine() is None
     ):
         ranges = _block_memo.blocks(text)
     if not ranges:

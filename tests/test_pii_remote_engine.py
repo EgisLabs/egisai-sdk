@@ -31,9 +31,11 @@ def _clean_state():
     # globals; leaking either across tests would make failures depend
     # on ordering.
     pii_scanner.set_remote_engine(None)
+    pii_scanner.reset_remote_failure()
     _pii_custom.reset_for_tests()
     yield
     pii_scanner.set_remote_engine(None)
+    pii_scanner.reset_remote_failure()
     _pii_custom.reset_for_tests()
 
 

@@ -117,8 +117,10 @@ from egisai._patches._common import (
     _apply_sanitization,
     _build_input_event,
     _decision_block,
+    _restamp_input_decision,
     _run_input_phase,
     _safe_text_preview,
+    _sanitize_unenforceable_block,
     _serialize_matched_policies,
     _stamp_output_block,
     _stamp_policy_timings,
@@ -2740,9 +2742,26 @@ def _wrap_client_query(orig: Any) -> Any:
                         raise PermissionError(msg)
 
                     if decision.verdict == "sanitize":
-                        _apply_sanitization(
+                        if not _apply_sanitization(
                             decision=decision, payload=payload, ev=ev
-                        )
+                        ):
+                            # Masking couldn't be applied to this payload
+                            # shape — fail CLOSED rather than ship raw PII
+                            # over stdio to the subprocess.
+                            block = _sanitize_unenforceable_block(decision)
+                            _restamp_input_decision(ev, block)
+                            ev["latency_ms"] = 0
+                            ev["enforcement_status"] = ENFORCEMENT_ENFORCED
+                            _safe_enqueue(ev)
+                            if opened_run_here:
+                                _close_owned_run(
+                                    owned_run, error="input policy block"
+                                )
+                            setattr(self, INFLIGHT_RUN_ATTR, None)
+                            raise PermissionError(
+                                f"[egisai] {block.message} "
+                                f"(matched={block.matched_policy})"
+                            )
                         # The shared sanitizer mutated ``payload["input"]``;
                         # update the local ``prompt`` we'll forward to
                         # the subprocess so the masked copy goes over
@@ -3178,9 +3197,25 @@ def _wrap_module_query(orig: Any) -> Any:
                         return
 
                     if decision.verdict == "sanitize":
-                        _apply_sanitization(
+                        if not _apply_sanitization(
                             decision=decision, payload=payload, ev=ev
-                        )
+                        ):
+                            # Masking couldn't be applied to this payload
+                            # shape — fail CLOSED rather than ship raw PII
+                            # over stdio to the subprocess.
+                            block = _sanitize_unenforceable_block(decision)
+                            _restamp_input_decision(ev, block)
+                            ev["latency_ms"] = 0
+                            ev["enforcement_status"] = ENFORCEMENT_ENFORCED
+                            _safe_enqueue(ev)
+                            cfg = get_config()
+                            msg = (
+                                f"[egisai] {block.message} "
+                                f"(matched={block.matched_policy})"
+                            )
+                            if cfg.on_block == "raise":
+                                raise PermissionError(msg)
+                            return
                         prompt = payload["input"]
 
                     # Smart Model Routing — session-scoped. Decide once
