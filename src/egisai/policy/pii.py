@@ -1275,6 +1275,104 @@ def _is_weak_guess(entity_type: str) -> bool:
     return entity_type == "US_BANK_NUMBER"
 
 
+#: Lowercase words an NER model sometimes glues to the *edge* of a PERSON
+#: span ("I **am** John Smith" detected as "am John Smith") even though
+#: they are never part of a name. Trimming them means only the name is
+#: masked, so the surrounding sentence stays readable
+#: (security-and-compliance.mdc rule 4 — a corrupted prompt is a real
+#: failure, visible to the customer). Deliberately small and restricted
+#: to grammatical function words: pronouns, the copula / auxiliary
+#: be-verbs, articles, possessive determiners, demonstratives and
+#: greetings. It intentionally excludes name particles ("van", "von",
+#: "de", "la", "al", …) and any content word, so a real multi-token name
+#: is never shortened. The whole-word match below is case-folded.
+_NAME_EDGE_STOPWORDS = frozenset({
+    "i", "you", "he", "she", "we", "they", "it",
+    "am", "is", "are", "was", "were", "be", "been", "being",
+    "a", "an", "the",
+    "this", "that", "these", "those",
+    "my", "your", "his", "her", "its", "our", "their",
+    "hi", "hello", "hey", "dear",
+})
+
+
+def _tighten_person_span(text: str, start: int, end: int) -> tuple[int, int]:
+    """Shrink a PERSON span to the name, dropping glued-on edge words.
+
+    An NER model occasionally returns a PERSON span that reaches past the
+    name into a neighbouring function word — "I **am** John Smith" comes
+    back as ``am John Smith``. Masking that whole span eats the ordinary
+    word ("Hi, I [name-redacted]"), which corrupts the prompt the model
+    sees. This trims leading/trailing surrounding whitespace, then drops
+    any leading or trailing whole word that is a grammatical function
+    word (``_NAME_EDGE_STOPWORDS``) — never a name particle or content
+    word — so only the name itself is masked.
+
+    Only ever *shrinks* the span (never grows it), so it cannot cause a
+    leak: the actual name still gets masked, and a span the model already
+    returned tightly (every corpus case on the bundled spaCy model) is
+    returned unchanged. Guarded on the text containing a capital letter,
+    mirroring :func:`_collect_hits`'s all-lowercase rejection, so an
+    all-lowercase prompt ("jane doe sent the invoice") is left to the
+    caller's existing handling.
+    """
+    # 1) Always strip surrounding whitespace — a leading/trailing space
+    #    is never part of the value and masking it is pure corruption.
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    if start >= end or not any(ch.isupper() for ch in text):
+        return start, end
+
+    def _next_word(i: int) -> tuple[int, int]:
+        """[word_start, word_end) of the token beginning at/after ``i``."""
+        while i < end and text[i].isspace():
+            i += 1
+        j = i
+        while j < end and not text[j].isspace():
+            j += 1
+        return i, j
+
+    def _prev_word(i: int) -> tuple[int, int]:
+        """[word_start, word_end) of the token ending at/before ``i``."""
+        while i > start and text[i - 1].isspace():
+            i -= 1
+        j = i
+        while j > start and not text[j - 1].isspace():
+            j -= 1
+        return j, i
+
+    # 2) Drop leading function words.
+    while start < end:
+        w0, w1 = _next_word(start)
+        if w0 >= w1:
+            break
+        word = text[w0:w1].strip(".,;:!?\"'()[]{}").lower()
+        if word in _NAME_EDGE_STOPWORDS:
+            start = w1
+        else:
+            break
+
+    # 3) Drop trailing function words.
+    while end > start:
+        w0, w1 = _prev_word(end)
+        if w0 >= w1:
+            break
+        word = text[w0:w1].strip(".,;:!?\"'()[]{}").lower()
+        if word in _NAME_EDGE_STOPWORDS:
+            end = w0
+        else:
+            break
+
+    # 4) Re-strip whitespace the trim exposed.
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    return start, end
+
+
 def _collect_hits(
     text: str,
     raw_results: Sequence[Any],
@@ -1367,10 +1465,22 @@ def _collect_hits(
                 non_english = not _pii_scores.looks_english(text)
             if non_english:
                 continue
+        hit_start, hit_end = int(result.start), int(result.end)
+        if op_type == "person_name":
+            # An NER model can return a PERSON span that reaches into a
+            # neighbouring function word ("I am John Smith" → "am John
+            # Smith"). Tighten it to the name so only the entity is
+            # masked, never the surrounding sentence. Only ever shrinks.
+            hit_start, hit_end = _tighten_person_span(text, hit_start, hit_end)
+            if hit_start >= hit_end:
+                # The span held no name once edge words were trimmed —
+                # it was a false positive, so drop it rather than mask
+                # an empty / whitespace range.
+                continue
         hits.append(
             _Hit(
-                start=int(result.start),
-                end=int(result.end),
+                start=hit_start,
+                end=hit_end,
                 op_type=op_type,
                 score=score,
                 entity_type=str(result.entity_type),

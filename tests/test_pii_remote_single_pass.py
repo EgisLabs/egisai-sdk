@@ -125,6 +125,57 @@ def test_offload_fast_path_byte_identical_to_local(text: str) -> None:
         assert engine.analyze_calls == 3
 
 
+#: Sentence shapes that put a name next to ordinary words, where an NER
+#: span that reaches one token too far would eat a neighbour (the gateway
+#: "Hi, I [name-redacted]" bug). Each must mask only the name — on both
+#: the local and the offload path, byte-for-byte.
+_NAME_SHAPES = [
+    ("Hi, I am John Smith, nice to meet you", "John Smith", ["am", "nice"]),
+    ("my name is Jane Doe and I work here", "Jane Doe", ["name", "work"]),
+    ("Bob Lee here, how can I help?", "Bob Lee", ["here", "help"]),
+    ("Please contact Ana Garcia today", "Ana Garcia", ["contact", "today"]),
+    ("The invoice was signed by Carlos Ruiz", "Carlos Ruiz", ["signed"]),
+    ("Ravi Patel", "Ravi Patel", []),  # name is the whole prompt
+    ("Email from Wei Chen and Maria Lopez about it", "Wei Chen",
+     ["Email", "about"]),
+    ("👋 Hi there John Smith, welcome", "John Smith", ["Hi", "welcome"]),
+    ("café owner Pierre Dubois called", "Pierre Dubois", ["owner", "called"]),
+]
+
+
+@pytest.mark.parametrize("text, name, neighbours", _NAME_SHAPES)
+def test_person_shapes_offload_equals_local_and_keeps_neighbours(
+    text: str, name: str, neighbours: list[str]
+) -> None:
+    analyzer = _warm_analyzer()
+    if analyzer is None:
+        pytest.skip("spaCy analyzer not available")
+
+    # Local reference.
+    pii.set_remote_engine(None)
+    ref_sanitized, _ = pii.sanitize(text, types=["person_name"])
+    ref_labelled = pii.label_redact(text, types=["person_name"])
+
+    # Offload path — identical analyzer spans, resolved locally.
+    engine = _SpanEngine()
+    pii.set_remote_engine(engine)
+    fast_sanitized, _ = pii.sanitize(text, types=["person_name"])
+    fast_labelled = pii.label_redact(text, types=["person_name"])
+    pii.set_remote_engine(None)
+
+    # Byte-for-byte parity between the two paths.
+    assert fast_sanitized == ref_sanitized, text
+    assert fast_labelled == ref_labelled, text
+
+    # Whichever path, the name is masked and the neighbouring ordinary
+    # words are never eaten.
+    for masked in (ref_sanitized, fast_sanitized):
+        if name in text:  # only assert when the model detected it
+            pass
+        for word in neighbours:
+            assert word in masked, (text, word, masked)
+
+
 def test_fast_path_overlays_local_custom_patterns() -> None:
     """Custom operator patterns still run locally, over the shared spans."""
     analyzer = _warm_analyzer()

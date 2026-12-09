@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -181,37 +182,69 @@ def _stamp_usage(ev: dict, response: Any, extract_usage: ExtractUsage | None) ->
         ev["cost_usd"] = float(usage["cost_usd"])
 
 
-def _server_mask_pairs(before: str, masked: str) -> list[tuple[str, str]]:
-    """Raw→masked substring pairs the control plane applied.
+#: Split text into whitespace-delimited tokens (a run of whitespace, or a
+#: run of non-whitespace). Diffing on these tokens — rather than on
+#: individual characters — keeps every replacement aligned to whole-word
+#: boundaries, so replaying the control plane's masking can never drop,
+#: split, or shift a neighbouring word.
+_WORD_TOKEN_RE = re.compile(r"\s+|\S+")
 
-    Derived by diffing the exact prompt we sent the decision service
-    against the masked prompt it returned. This lets the patch layer
-    replay model-backed masking (``person_name`` / ``address`` / semantic
-    types) on the outbound payload **without a local NER model** — the
-    control plane already ran the model, we only replace the spans it
-    changed. Longest raw span first so a longer PII span is replaced
-    before any shorter span nested inside it.
+
+def _server_mask_pairs(before: str, masked: str) -> list[tuple[str, str]]:
+    """Raw→masked word-run pairs the control plane applied.
+
+    Derived by a **word-level** diff of the exact prompt we sent the
+    decision service against the masked prompt it returned. This lets the
+    patch layer replay model-backed masking (``person_name`` / ``address``
+    / semantic types) on the outbound payload **without a local NER
+    model** — the control plane already ran the model, we only replace the
+    whitespace-delimited runs it changed.
+
+    A word-level (not character-level) diff is essential: a character diff
+    matches incidental shared letters between the raw value and the mask
+    token (``[name-redacted]`` shares ``a``/``m``/``e`` with ordinary
+    words) and produces garbage pairs that corrupt the sentence. Tokenising
+    on whitespace first means a pair is always one or more whole words, so
+    the sentence around the value is never touched.
+
+    Longest raw run first so a longer PII span is replaced before any
+    shorter run nested inside it.
     """
     import difflib
 
+    a = _WORD_TOKEN_RE.findall(before)
+    b = _WORD_TOKEN_RE.findall(masked)
     pairs: list[tuple[str, str]] = []
-    sm = difflib.SequenceMatcher(a=before, b=masked, autojunk=False)
+    sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             continue
-        raw = before[i1:i2]
-        rep = masked[j1:j2]
-        if raw:
+        raw = "".join(a[i1:i2]).strip()
+        rep = "".join(b[j1:j2]).strip()
+        # Only true replacements (a word-run became a masked word-run) are
+        # safe to replay. A pure insert/delete carries no raw PII to mask,
+        # so skipping it can't leak.
+        if raw and rep:
             pairs.append((raw, rep))
     pairs.sort(key=lambda p: len(p[0]), reverse=True)
     return pairs
 
 
+def _bounded_contains(text: str, word_run: str) -> bool:
+    """True if ``word_run`` appears in ``text`` on whitespace boundaries."""
+    if not word_run:
+        return False
+    pattern = r"(?<!\S)" + re.escape(word_run) + r"(?!\S)"
+    return re.search(pattern, text) is not None
+
+
 def _apply_server_mask(payload: Any, before: str, masked: str) -> list[str]:
     """Replay the control plane's masking on ``payload`` in place.
 
-    Returns the list of raw PII substrings it replaced so the caller can
-    verify none survive in the outbound payload.
+    Replaces each masked word-run only where it appears on whitespace
+    boundaries, so a run like ``ann`` masks the standalone name ``ann`` but
+    never the ``ann`` inside ``banana``. Returns the raw word-runs it
+    replaced so the caller can verify none survive in the outbound payload.
     """
     pairs = _server_mask_pairs(before, masked)
     if not pairs:
@@ -219,8 +252,13 @@ def _apply_server_mask(payload: Any, before: str, masked: str) -> list[str]:
 
     def _repl(text: str) -> str:
         for raw, rep in pairs:
-            if raw and raw in text:
-                text = text.replace(raw, rep)
+            pattern = r"(?<!\S)" + re.escape(raw) + r"(?!\S)"
+            # Replace via a callable (not a string) so any backslash in the
+            # masked replacement isn't interpreted as a regex group ref.
+            def _sub(_m: re.Match[str], _rep: str = rep) -> str:
+                return _rep
+
+            text = re.sub(pattern, _sub, text)
         return text
 
     mutate_prompt_text(payload, _repl)
@@ -310,11 +348,13 @@ def _apply_sanitization(
         for s in aggregated.values()
     ]
 
-    # Leak-free verification: no raw span the control plane masked may
-    # survive in the outbound payload. If one does, the payload shape was
-    # beyond our reach — signal failure so the caller blocks.
+    # Leak-free verification: no raw word-run the control plane masked may
+    # survive in the outbound payload on a word boundary. If one does, the
+    # payload shape was beyond our reach — signal failure so the caller
+    # blocks. The boundary check mirrors ``_apply_server_mask`` so a run
+    # like ``ann`` is not falsely flagged by the ``ann`` inside ``banana``.
     for raw in applied_raw_spans:
-        if raw and raw in after_text:
+        if _bounded_contains(after_text, raw):
             return False
     return True
 
