@@ -812,6 +812,45 @@ def _entities_for_filter(
     return list(entities)
 
 
+def _ner_sharing_disabled() -> bool:
+    """True when the shared-NER-analysis optimisation is rolled back.
+
+    Tied to the same ``EGISAI_POLICY_SNAPSHOT=0`` lever as ``_needs_ner``
+    so the A/B benchmark (and an operator rollback) restores the exact
+    pre-optimisation pipeline: one analyzer pass per entity subset.
+    """
+    raw = (os.environ.get("EGISAI_POLICY_SNAPSHOT") or "").strip().lower()
+    return raw in ("0", "false", "no", "off")
+
+
+def _analysis_entities(
+    type_filter: list[str] | None, need_ner: bool
+) -> list[str] | None:
+    """Entity scope to hand the analyzer for this pass.
+
+    When the spaCy NER pass is running anyway (``need_ner``), analyze the
+    FULL recognizer set (``entities=None``) rather than the subset this
+    one caller cares about. The NLP pass cost is independent of the
+    entity list — narrowing it only skips a few cheap regex recognizers —
+    but a narrow scope gives the analysis cache a *different key* per
+    subset, so detection (``scan``), the ``sanitize`` mask pass, the
+    audit ``label_redact`` pass, and every separate ``pii_scan`` rule on
+    one text each re-ran the identical, expensive pass. Sharing one
+    ``entities=None`` key collapses them to a single pass.
+
+    This is byte-identical, not approximate: egisai resolves overlaps and
+    filters to ``type_filter`` itself in ``_resolve_detections`` /
+    ``_apply_results`` *after* the analyzer returns, so a superset of raw
+    spans yields the same findings and the same masks — verified to 0
+    diffs across the benchmark corpus. Regex-only passes
+    (``need_ner=False``) keep their narrow scope so the blank-pipeline
+    fast path is untouched.
+    """
+    if need_ner and not _ner_sharing_disabled():
+        return None
+    return _entities_for_filter(type_filter)
+
+
 def _scan_with_presidio(
     text: str,
     analyzer,  # type: ignore[no-untyped-def]
@@ -827,12 +866,13 @@ def _scan_with_presidio(
     recognizers run or how their spans are scored — see
     ``_pii_analysis_cache._blank_artifacts`` for the equivalence argument.
 
-    The entity set passed to the analyzer is always the full set for the
-    filter (``None`` = everything). Narrowing it would change Presidio's
-    overlap resolution, which is exactly the kind of quiet verdict change
-    this work must not introduce.
+    The entity set passed to the analyzer is the full set (``None``)
+    whenever the NER pass runs, so detection / mask / label / multi-rule
+    passes on one text share a single cache entry; egisai filters to
+    ``type_filter`` downstream so the result is byte-identical — see
+    ``_analysis_entities``.
     """
-    entities = _entities_for_filter(type_filter)
+    entities = _analysis_entities(type_filter, need_ner)
     results = _pii_analysis_cache.analyze_cached(
         analyzer, text=text, entities=entities, need_ner=need_ner
     )
@@ -863,12 +903,13 @@ def _sanitize_with_presidio(
     mask_char: str,
 ) -> tuple[str, list[Sanitization]]:
     """Apply shape-preserving masks driven by Presidio results."""
-    entities = _entities_for_filter(type_filter)
+    need_ner = _needs_ner(type_filter) or has_custom_patterns()
+    entities = _analysis_entities(type_filter, need_ner)
     raw_results = _pii_analysis_cache.analyze_cached(
         analyzer,
         text=text,
         entities=entities,
-        need_ner=_needs_ner(type_filter) or has_custom_patterns(),
+        need_ner=need_ner,
     )
     return _apply_results(
         text,
@@ -885,12 +926,13 @@ def _label_redact_with_presidio(
     type_filter: list[str] | None,
 ) -> str:
     """Replace spans with typed labels — shape doesn't matter."""
-    entities = _entities_for_filter(type_filter)
+    need_ner = _needs_ner(type_filter) or has_custom_patterns()
+    entities = _analysis_entities(type_filter, need_ner)
     raw_results = _pii_analysis_cache.analyze_cached(
         analyzer,
         text=text,
         entities=entities,
-        need_ner=_needs_ner(type_filter) or has_custom_patterns(),
+        need_ner=need_ner,
     )
     masked, _ = _apply_results(
         text,
