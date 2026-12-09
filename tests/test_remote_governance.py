@@ -142,6 +142,39 @@ def test_503_pii_unavailable_is_block_not_outage() -> None:
     assert d.reason_code == "pii_engine_unavailable"
 
 
+def test_200_pii_check_unavailable_is_plain_block_not_outage_or_cache() -> None:
+    """Cloud transient fail-closed arrives as a NORMAL 200 block.
+
+    The control plane returns the gateway's own ``pii_check_unavailable``
+    reason as an ordinary 200 block (not a 503 outage). The SDK must
+    enforce it like any policy block — verdict + reason surfaced to the
+    caller — never count it as a control-plane outage, and (because the
+    server marks it ``cacheable=False``) re-ask on every call so a
+    recovered worker stops blocking immediately.
+    """
+    calls = {"n": 0}
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(
+            200,
+            json={
+                "verdict": "block",
+                "reason_code": "pii_check_unavailable",
+                "message": "PII check temporarily unavailable",
+                "cacheable": False,
+            },
+        )
+
+    gov = _governor_with(handler)
+    d = gov.decide(_req("same"))
+    assert d.verdict == "block"
+    assert d.reason_code == "pii_check_unavailable"
+    assert gov.outage_total() == 0  # a plain block, not an outage
+    gov.decide(_req("same"))
+    assert calls["n"] == 2  # transient ⇒ not cached, re-asks each call
+
+
 def test_transport_error_is_outage() -> None:
     def handler(r: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("boom", request=r)
@@ -402,14 +435,17 @@ def test_pii_fails_closed_on_outage_without_ner(
     assert decision.reason_code == "pii_engine_unavailable"
 
 
-def test_remote_sanitize_needing_ner_fails_closed_without_local_pii(
+def test_remote_sanitize_needing_ner_keeps_sanitize_with_server_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from egisai.policy.engine import PolicyDecision
 
     _config.set_config(_cfg(local_pii=False))
     _set_rules([{"name": "Mask PII", "type": "pii_scan", "config": {}}])
-    # Control plane asks to mask a model-backed (NER) type.
+    # Control plane asks to mask a model-backed (NER) type AND returns the
+    # already-masked prompt. The SDK has no local NER model, but it can
+    # replay the control plane's masking onto the payload — so it must
+    # KEEP the sanitize verdict and mask+forward, never block.
     san = PolicyDecision(
         verdict="sanitize",
         reason_code="pii_sanitized",
@@ -428,7 +464,40 @@ def test_remote_sanitize_needing_ner_fails_closed_without_local_pii(
         prompt_text="hello Alice",
     )
     decision = _evaluator.evaluate(call)
-    # Cannot mask a name locally without NER → fail closed, never leak.
+    assert decision.verdict == "sanitize"
+    assert decision.sanitize_types == ["person_name"]
+    assert decision.sanitized_text == "hello [name-redacted]"
+
+
+def test_remote_sanitize_needing_ner_blocks_only_without_server_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from egisai.policy.engine import PolicyDecision
+
+    _config.set_config(_cfg(local_pii=False))
+    _set_rules([{"name": "Mask PII", "type": "pii_scan", "config": {}}])
+    # Model-backed type, but the control plane returned NO masked prompt
+    # to apply — there is then no safe way to mask locally, so fail closed.
+    san = PolicyDecision(
+        verdict="sanitize",
+        reason_code="pii_sanitized",
+        message="masked",
+        matched_policy="Mask PII",
+        sanitize_types=["person_name"],
+        sanitized_text=None,
+    )
+    fake = _FakeGovernor(decision=san)
+    monkeypatch.setattr(_evaluator, "_get_remote_governor", lambda: fake)
+
+    call = _evaluator.InputCall(
+        source="openai",
+        target="openai.chat.completions.create",
+        model="gpt-4o",
+        prompt_text="hello Alice",
+    )
+    decision = _evaluator.evaluate(call)
+    # Cannot mask a name locally without NER and no server text → fail
+    # closed, never leak.
     assert decision.verdict == "block"
     assert decision.reason_code == "pii_sanitize_requires_local_ner"
 

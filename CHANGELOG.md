@@ -7,6 +7,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.94.6] — 2026-12-08
+
+### Fixed
+
+- **A `sanitize` PII policy now always masks and forwards in remote
+  governance, instead of blocking.** When a sanitize verdict needed
+  model-backed masking (a person name, address, or semantic type) and
+  the SDK had no local NER model (the default remote posture), the call
+  was refused outright — the model never ran. The SDK now replays the
+  control plane's masking (the already-masked prompt it returns in the
+  decision) onto the outbound payload, so names and addresses are masked
+  even without a local model. This works for every framework adapter
+  (OpenAI chat + Responses, Anthropic, Gemini, the HTTP/"legacy"
+  fallback, and claude_agent_sdk). A sanitize only blocks now when a
+  masked span genuinely cannot be removed from the payload, and then
+  with the specific reason code `pii_sanitize_unenforceable`.
+
+### Performance
+
+- **PII offload is now one worker round trip per text, not two.** When
+  detection is offloaded to the internal NER worker, `scan`, `sanitize`,
+  and the audit `label_redact` used to each make their own call for the
+  same text — the worker ran a fresh spaCy pass every time. The worker
+  now exposes a single `analyze` step that returns the raw analyzer
+  spans once (non-PII: entity type + offsets + score only); egisai
+  resolves overlaps, filters to each caller's types, and applies masks
+  **locally** from that one span set, and the backend engine caches the
+  span pass per text so `scan` + `sanitize` + `label_redact` on one
+  decision share a single round trip. **No verdict changes** — the
+  fast path mirrors the local warm path exactly and is verified
+  byte-identical across the benchmark corpus × every type filter, with
+  unchanged frozen catch / wrong-block. The block-decomposition path
+  also collapses to one whole-text analysis when offload is on (instead
+  of one call per block), so a multi-block prompt is a single round
+  trip. Falls back to the per-operation path, and then to local
+  detection, if the worker lacks the `analyze` step or is unreachable
+  (fail-open on cloud, fail-closed on-prem — unchanged).
+
+## [0.94.4] — 2026-12-08
+
+### Performance
+
+- **The Phase-2-prep PII masking pass is skipped when nothing in Phase 2
+  will read it.** `evaluate_policies` used to always produce a masked
+  copy of the prompt after a `sanitize` match, to hand to the Phase 2
+  consumers (the `semantic_guard` judge and the prompt-injection smart
+  tier). But it did so *unconditionally* — even when the policy set has
+  neither, which is the common `pii_scan`-sanitize-only case. That copy
+  was then discarded (the prompt the model receives is masked separately
+  by the caller's finalize step), so the pass was pure waste. When PII
+  detection is offloaded to the internal NER worker that waste is a whole
+  network round trip per decision. The pass now runs only when a Phase 2
+  rule or a wired injection smart tier is actually in scope. **No verdict
+  changes** — the sanitize verdict and its types come from the Phase 1
+  matches, not from this copy, and whenever Phase 2 does read the text it
+  is still masked first (security-and-compliance.mdc §2). Offloaded
+  decisions drop from **3 → 2** worker round trips on the hot
+  `pii_scan`-sanitize path; measured in-process (offload on, localhost
+  worker) engine p50 **2.86 → 1.94 ms (−32 %)**, and on a deployed
+  server where each round trip is a cross-service hop the saving is the
+  full per-hop latency.
+
+### Added
+
+- The internal NER worker now stamps its own compute time on each PII
+  reply (`Server-Timing: ner;dur=…`, numbers only), so the control plane
+  can split the offload cost into worker-compute vs network. Surfaced on
+  `/v1/sdk/decision` as `pii_offload` / `pii_offload_net` /
+  `pii_offload_worker` segments.
+
 ## [0.94.3] — 2026-12-08
 
 ### Performance

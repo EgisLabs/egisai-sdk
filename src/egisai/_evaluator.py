@@ -526,17 +526,28 @@ def _guard_remote_sanitize(decision: PolicyDecision) -> PolicyDecision:
     """Keep default-remote sanitize leak-free.
 
     In the default remote posture (no ``local_pii``) the NER model is
-    not present, so a ``sanitize`` verdict that needs model-backed
-    masking (``person_name`` / ``address`` / …) cannot be applied to the
-    outbound payload locally. Rather than forward under-masked PII to the
-    provider, fail CLOSED with an actionable message. Deterministic types
-    (SSN / card / IBAN / email / phone / api_key) mask locally with regex
-    and pass through unchanged.
+    not present locally. But the control plane ran its own model and
+    returned the fully masked prompt in ``decision.sanitized_text`` — the
+    patch layer applies exactly that masking to the outbound payload (see
+    ``_patches._common._apply_sanitization``), so model-backed types
+    (``person_name`` / ``address`` / …) are masked even without a local
+    model. In that case we KEEP the sanitize verdict and mask+forward.
+
+    Only when the control plane gave us no masked text to apply AND the
+    types need model-backed detection do we fail CLOSED — there is then
+    no safe way to mask locally, so refuse rather than forward under-
+    masked PII. Deterministic types (SSN / card / IBAN / email / phone /
+    api_key) always mask locally with regex and pass through.
     """
     if decision.verdict != "sanitize":
         return decision
     cfg = get_config_optional()
     if cfg is not None and cfg.local_pii:
+        return decision
+    # The control plane already masked the prompt — the patch layer can
+    # replay that masking on the payload without a local NER model.
+    server_masked = getattr(decision, "sanitized_text", None)
+    if isinstance(server_masked, str) and server_masked:
         return decision
     try:
         from egisai.policy import pii as _pii
@@ -550,9 +561,10 @@ def _guard_remote_sanitize(decision: PolicyDecision) -> PolicyDecision:
 
     message = (
         "PII sanitize needs model-backed detection that is not available "
-        "locally in remote governance mode. Enable local_pii=True (downloads "
-        "the NER model) or set the policy action to 'block'. This call was "
-        "refused rather than forwarded with unmasked PII."
+        "locally and the control plane returned no masked prompt to apply. "
+        "Enable local_pii=True (downloads the NER model) or set the policy "
+        "action to 'block'. This call was refused rather than forwarded with "
+        "unmasked PII."
     )
     rec = MatchedPolicyRecord(
         name=decision.matched_policy or "PII sanitize",

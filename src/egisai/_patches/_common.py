@@ -181,14 +181,74 @@ def _stamp_usage(ev: dict, response: Any, extract_usage: ExtractUsage | None) ->
         ev["cost_usd"] = float(usage["cost_usd"])
 
 
+def _server_mask_pairs(before: str, masked: str) -> list[tuple[str, str]]:
+    """Raw→masked substring pairs the control plane applied.
+
+    Derived by diffing the exact prompt we sent the decision service
+    against the masked prompt it returned. This lets the patch layer
+    replay model-backed masking (``person_name`` / ``address`` / semantic
+    types) on the outbound payload **without a local NER model** — the
+    control plane already ran the model, we only replace the spans it
+    changed. Longest raw span first so a longer PII span is replaced
+    before any shorter span nested inside it.
+    """
+    import difflib
+
+    pairs: list[tuple[str, str]] = []
+    sm = difflib.SequenceMatcher(a=before, b=masked, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        raw = before[i1:i2]
+        rep = masked[j1:j2]
+        if raw:
+            pairs.append((raw, rep))
+    pairs.sort(key=lambda p: len(p[0]), reverse=True)
+    return pairs
+
+
+def _apply_server_mask(payload: Any, before: str, masked: str) -> list[str]:
+    """Replay the control plane's masking on ``payload`` in place.
+
+    Returns the list of raw PII substrings it replaced so the caller can
+    verify none survive in the outbound payload.
+    """
+    pairs = _server_mask_pairs(before, masked)
+    if not pairs:
+        return []
+
+    def _repl(text: str) -> str:
+        for raw, rep in pairs:
+            if raw and raw in text:
+                text = text.replace(raw, rep)
+        return text
+
+    mutate_prompt_text(payload, _repl)
+    return [raw for raw, _ in pairs]
+
+
 def _apply_sanitization(
     *, decision: PolicyDecision, payload: Any, ev: dict
-) -> None:
+) -> bool:
     """Mask PII in ``payload`` and stamp the audit event with what we did.
 
-    Mutates the payload in place so the upstream framework
-    serializes the masked text. The audit event records the count
-    and mask shape per kind, never the original value.
+    Mutates the payload in place so the upstream framework serializes the
+    masked text. The audit event records the count and mask shape per
+    kind, never the original value.
+
+    Masking has two sources that compose:
+
+    * **Deterministic** (SSN / card / IBAN / email / phone / api_key) —
+      masked locally with regex, always available.
+    * **Model-backed** (``person_name`` / ``address`` / semantic types) —
+      the SDK has no local NER model in the default remote posture, so we
+      replay the control plane's masking from ``decision.sanitized_text``
+      (the prompt it already masked) onto the payload.
+
+    Returns ``True`` when the outbound payload is leak-free. Returns
+    ``False`` only when a span the control plane masked could not be
+    removed from the payload (an unsupported payload shape) — the caller
+    then fails CLOSED and blocks rather than forward unmasked PII.
     """
     aggregated: dict[str, Sanitization] = {}
 
@@ -213,7 +273,28 @@ def _apply_sanitization(
     before_text = ev.get("_prompt_text_original") or extract_payload_text(payload)
     ev["prompt_preview_before"] = _safe_text_preview(before_text)
 
+    # 1) Deterministic pass — masks regex PII locally and fills the audit
+    #    counts. Idempotent, so it's safe to also run when the control
+    #    plane already masked those spans.
     mutate_prompt_text(payload, _transform)
+
+    # 2) Model-backed pass — replay the control plane's masking for the
+    #    NER / semantic spans the local deterministic pass cannot detect.
+    server_masked = getattr(decision, "sanitized_text", None)
+    applied_raw_spans: list[str] = []
+    if (
+        isinstance(server_masked, str)
+        and server_masked
+        and server_masked != before_text
+    ):
+        applied_raw_spans = _apply_server_mask(payload, before_text, server_masked)
+        # Record the model-backed types in the audit even though the
+        # deterministic pass could not re-detect them locally.
+        for t in decision.sanitize_types or ():
+            if t not in aggregated:
+                aggregated[t] = Sanitization(
+                    type=t, count=1, pattern="[redacted]"
+                )
 
     ev["payload_preview"] = safe_preview(payload)
 
@@ -228,6 +309,59 @@ def _apply_sanitization(
         {"type": s.type, "count": s.count, "pattern": s.pattern}
         for s in aggregated.values()
     ]
+
+    # Leak-free verification: no raw span the control plane masked may
+    # survive in the outbound payload. If one does, the payload shape was
+    # beyond our reach — signal failure so the caller blocks.
+    for raw in applied_raw_spans:
+        if raw and raw in after_text:
+            return False
+    return True
+
+
+def _sanitize_unenforceable_block(decision: PolicyDecision) -> PolicyDecision:
+    """Turn an un-maskable sanitize into a block with a specific reason.
+
+    Only reached when :func:`_apply_sanitization` could not remove a
+    masked span from the outbound payload (an unsupported payload shape),
+    so forwarding would leak PII. Block with a clear, actionable reason
+    instead of silently passing the raw value to the provider.
+    """
+    from egisai.policy.engine import MatchedPolicyRecord
+
+    message = (
+        "PII sanitize could not be applied to this request's payload "
+        "shape, so the call was blocked rather than forwarded with "
+        "unmasked PII. File an issue with the framework and payload type."
+    )
+    rec = MatchedPolicyRecord(
+        name=decision.matched_policy or "PII sanitize",
+        type="pii_scan",
+        verdict="block",
+        reason_code="pii_sanitize_unenforceable",
+        message=message,
+    )
+    return PolicyDecision.deny(
+        reason_code="pii_sanitize_unenforceable",
+        message=message,
+        matched_policy=rec.name,
+        matched_policies=(rec,),
+    )
+
+
+def _restamp_input_decision(ev: dict, decision: PolicyDecision) -> None:
+    """Re-stamp the input audit fields after a late verdict change.
+
+    Used when a ``sanitize`` falls back to a block because masking could
+    not be applied — the event must reflect the block that actually
+    shipped, not the sanitize we attempted.
+    """
+    ev["verdict"] = decision.verdict
+    ev["reason_code"] = decision.reason_code
+    ev["reason"] = decision.message
+    ev["matched_policy"] = decision.matched_policy
+    ev["matched_policies"] = _serialize_matched_policies(decision)
+    ev["prompt_decision"] = _decision_block(decision)
 
 
 def _label_redact_tool_input(tool_input: Any) -> str | None:
@@ -1433,7 +1567,19 @@ def _gate_call_inner(
                 return resumed
 
         if decision.verdict == "sanitize":
-            _apply_sanitization(decision=decision, payload=payload, ev=ev)
+            if not _apply_sanitization(
+                decision=decision, payload=payload, ev=ev
+            ):
+                block = _sanitize_unenforceable_block(decision)
+                _restamp_input_decision(ev, block)
+                ev["latency_ms"] = 0
+                return _block_response(
+                    decision=block,
+                    ev=ev,
+                    model=model,
+                    stub_factory=stub_factory,
+                    step_started=step_started,
+                )
 
         # Smart Model Routing — after sanitization (the decision
         # service only ever sees the redacted preview), before the
@@ -1695,7 +1841,19 @@ async def _async_gate_call_inner(
                 return resumed
 
         if decision.verdict == "sanitize":
-            _apply_sanitization(decision=decision, payload=payload, ev=ev)
+            if not _apply_sanitization(
+                decision=decision, payload=payload, ev=ev
+            ):
+                block = _sanitize_unenforceable_block(decision)
+                _restamp_input_decision(ev, block)
+                ev["latency_ms"] = 0
+                return _block_response(
+                    decision=block,
+                    ev=ev,
+                    model=model,
+                    stub_factory=stub_factory,
+                    step_started=step_started,
+                )
 
         # Smart Model Routing — see the sync sibling. The decision
         # round-trip is a blocking httpx call, so it's parked on a

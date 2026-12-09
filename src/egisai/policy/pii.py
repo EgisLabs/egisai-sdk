@@ -144,6 +144,23 @@ class RemotePIIEngine(Protocol):
 
     Return values MUST match the local functions exactly so callers
     can't tell the work ran elsewhere.
+
+    An engine MAY additionally expose an OPTIONAL single-round-trip
+    capability::
+
+        def analyze_spans(self, text: str) -> Sequence[Any] | None: ...
+
+    which returns the one analyzer pass as raw spans so the SDK can run
+    ``scan`` / ``sanitize`` / ``label_redact`` locally off a single
+    remote NER pass (see :func:`_remote_spans_fast_path`). It is NOT a
+    required protocol member — it's discovered at runtime with
+    ``getattr`` so older engines (and the SDK's own HTTP remote engine)
+    stay valid — but when present each span exposes ``start`` / ``end``
+    / ``entity_type`` / ``score`` / ``context`` (offsets and a label,
+    never a value), exactly the shape :func:`_resolve_detections` reads.
+    ``None`` means "not available" (regex-only fallback or an older
+    build); a raise signals an outage handled by the same
+    fail-open / fail-closed path as the methods below.
     """
 
     def scan(self, text: str) -> list[PIIFinding]: ...
@@ -402,6 +419,72 @@ def has_custom_patterns() -> bool:
         return True
 
 
+def analyze_spans(text: str) -> list[Any] | None:
+    """Full analyzer pass for ``text``, as raw spans — the worker's endpoint.
+
+    Runs the heavy spaCy/Presidio pass **once** over the whole text with
+    every recognizer enabled (``entities=None``, ``need_ner=True``) and
+    returns the frozen ``Span`` list the analyzer produced. The control
+    plane's NER worker exposes this over ``/v1/pii/analyze`` so the main
+    service can run detection, masking and labelling from a single round
+    trip: the spans carry only offsets, an entity label, a score and a
+    context bool — never a value — and :func:`_resolve_detections` /
+    :func:`_apply_results` turn them into findings / masks / labels
+    locally, byte-identically to the warm path.
+
+    Spans are offsets into the **NFKC-normalised** text (the same
+    ``_normalize_for_pii`` every detector runs), so any caller applying
+    them must normalise the same way — which the SDK does.
+
+    Returns ``None`` when the analyzer is not warm (regex-only fallback):
+    the regex chain is span-free, so the caller uses the per-operation
+    path instead. An empty list is a real "warm analyzer, no PII" result.
+    """
+    if not text:
+        return []
+    analyzer = _pii_loader.try_get_analyzer()
+    if analyzer is None:
+        return None
+    normalized = _normalize_for_pii(text)
+    try:
+        return list(
+            _pii_analysis_cache.analyze_cached(
+                analyzer, text=normalized, entities=None, need_ner=True
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 — fail to the per-op path
+        LOGGER.warning(
+            "[egisai] analyze_spans raised %s: %s — caller falls back to "
+            "per-operation detection.",
+            exc.__class__.__name__,
+            exc,
+        )
+        return None
+
+
+def _remote_spans_fast_path(
+    engine: RemotePIIEngine, text: str
+) -> list[Any] | None:
+    """Fetch the one remote analyzer pass for ``text``, or ``None``.
+
+    ``None`` means "fall back to the per-operation remote path" — the
+    worker is older (no ``analyze_spans``), on the regex-only fallback, or
+    this build's engine doesn't implement it. A raise is a real outage:
+    it sets the remote-failure flag (so on-prem fails closed) and returns
+    ``None`` on cloud so the caller degrades locally, exactly like the
+    other remote methods.
+    """
+    analyze = getattr(engine, "analyze_spans", None)
+    if analyze is None:
+        return None
+    try:
+        return analyze(text)
+    except Exception as exc:  # noqa: BLE001 — cloud falls open, on-prem closed
+        note_remote_failure()
+        _log_remote_pii_failure("analyze", exc)
+        return None
+
+
 def scan(text: str, types: list[str] | None = None) -> list[PIIFinding]:
     """Run every detector and return validated findings.
 
@@ -427,26 +510,49 @@ def scan(text: str, types: list[str] | None = None) -> list[PIIFinding]:
     type_filter = _resolve_types(types, None)
     engine = _remote_engine
     if engine is not None:
-        try:
-            remote_built_in = engine.scan(text)
-        except Exception as exc:  # noqa: BLE001 — cloud falls open to local
-            note_remote_failure()
-            _log_remote_pii_failure("scan", exc)
-            # On-prem: do not touch the local engine — the evaluator
-            # refuses with pii_engine_unavailable after this flag.
-            if _remote_failure_is_fail_closed():
-                return []
-        else:
-            # The worker only knows the built-in detectors — custom
-            # operator patterns are published into THIS process's
-            # policy cache (see ``_pii_custom.notify_rules``), never
-            # the worker's — so overlay them here. Same union the
-            # local path returns, just with the heavy pass offloaded.
-            out = remote_built_in + _scan_custom(_normalize_for_pii(text))
+        # Fast path: one remote analyzer pass, resolved locally. Shared
+        # across scan / sanitize / label_redact on the same text so a
+        # governed decision pays a single worker round trip, not one per
+        # operation. Byte-identical to the warm local path — same
+        # ``_findings_from_results`` the analyzer path uses.
+        spans = _remote_spans_fast_path(engine, text)
+        if spans is not None:
+            normalized = _normalize_for_pii(text)
+            out = _findings_from_results(
+                normalized, spans, type_filter
+            ) + _scan_custom(normalized)
             if type_filter is not None:
                 wanted = set(type_filter)
                 out = [f for f in out if f.type in wanted]
             return out
+        if remote_failed():
+            # The fast path hit an outage and already recorded it. On-prem
+            # fails closed (the evaluator refuses with
+            # pii_engine_unavailable); cloud falls through to local below —
+            # no second remote call on an already-failing worker.
+            if _remote_failure_is_fail_closed():
+                return []
+        else:
+            # analyze_spans is unavailable (older worker, or regex-only
+            # fallback) — use the per-operation remote path.
+            try:
+                remote_built_in = engine.scan(text)
+            except Exception as exc:  # noqa: BLE001 — cloud falls open
+                note_remote_failure()
+                _log_remote_pii_failure("scan", exc)
+                if _remote_failure_is_fail_closed():
+                    return []
+            else:
+                # The worker only knows the built-in detectors — custom
+                # operator patterns are published into THIS process's
+                # policy cache (see ``_pii_custom.notify_rules``), never
+                # the worker's — so overlay them here. Same union the
+                # local path returns, just with the heavy pass offloaded.
+                out = remote_built_in + _scan_custom(_normalize_for_pii(text))
+                if type_filter is not None:
+                    wanted = set(type_filter)
+                    out = [f for f in out if f.type in wanted]
+                return out
     text = _normalize_for_pii(text)
     analyzer = _pii_loader.try_get_analyzer()
     built_in: list[PIIFinding] = []
@@ -496,19 +602,17 @@ def sanitize(
 
     engine = _remote_engine
     if engine is not None:
-        try:
-            masked, records = engine.sanitize(text, type_filter, mask_char)
-        except Exception as exc:  # noqa: BLE001 — cloud falls open to local
-            note_remote_failure()
-            _log_remote_pii_failure("sanitize", exc)
-            if _remote_failure_is_fail_closed():
-                return text, []
-        else:
-            # Overlay custom operator patterns locally, over the
-            # worker's already-masked text — same order the local path
-            # uses (built-ins first, custom last) so an audit record
-            # never double-counts one value. The worker never sees the
-            # custom patterns, so this is the only place they run.
+        # Fast path: reuse the single remote analyzer pass (see ``scan``).
+        spans = _remote_spans_fast_path(engine, text)
+        if spans is not None:
+            normalized = _normalize_for_pii(text)
+            masked, records = _apply_results(
+                normalized,
+                spans,
+                type_filter=type_filter,
+                mask_char=mask_char,
+                label_mode=False,
+            )
             masked, custom_tally = _pii_custom.apply(
                 masked, type_filter, mask_char
             )
@@ -517,6 +621,31 @@ def sanitize(
                     Sanitization(type=type_id, count=count, pattern=shape)
                 )
             return masked, records
+        if remote_failed():
+            if _remote_failure_is_fail_closed():
+                return text, []
+        else:
+            try:
+                masked, records = engine.sanitize(text, type_filter, mask_char)
+            except Exception as exc:  # noqa: BLE001 — cloud falls open
+                note_remote_failure()
+                _log_remote_pii_failure("sanitize", exc)
+                if _remote_failure_is_fail_closed():
+                    return text, []
+            else:
+                # Overlay custom operator patterns locally, over the
+                # worker's already-masked text — same order the local path
+                # uses (built-ins first, custom last) so an audit record
+                # never double-counts one value. The worker never sees the
+                # custom patterns, so this is the only place they run.
+                masked, custom_tally = _pii_custom.apply(
+                    masked, type_filter, mask_char
+                )
+                for type_id, (count, shape) in custom_tally.items():
+                    records.append(
+                        Sanitization(type=type_id, count=count, pattern=shape)
+                    )
+                return masked, records
 
     text = _normalize_for_pii(text)
     if type_filter is not None:
@@ -587,17 +716,33 @@ def label_redact(
     type_filter = _resolve_types(types, kinds)
     engine = _remote_engine
     if engine is not None:
-        try:
-            redacted = engine.label_redact(text, type_filter)
-        except Exception as exc:  # noqa: BLE001 — cloud falls open to local
-            note_remote_failure()
-            _log_remote_pii_failure("label_redact", exc)
+        # Fast path: reuse the single remote analyzer pass (see ``scan``).
+        spans = _remote_spans_fast_path(engine, text)
+        if spans is not None:
+            normalized = _normalize_for_pii(text)
+            redacted, _ = _apply_results(
+                normalized,
+                spans,
+                type_filter=type_filter,
+                mask_char="#",
+                label_mode=True,
+            )
+            return _pii_custom.redact_labels(redacted, type_filter)
+        if remote_failed():
             if _remote_failure_is_fail_closed():
                 return text
         else:
-            # Custom labels are this process's job — overlay them on
-            # the worker's built-in labelled text.
-            return _pii_custom.redact_labels(redacted, type_filter)
+            try:
+                redacted = engine.label_redact(text, type_filter)
+            except Exception as exc:  # noqa: BLE001 — cloud falls open
+                note_remote_failure()
+                _log_remote_pii_failure("label_redact", exc)
+                if _remote_failure_is_fail_closed():
+                    return text
+            else:
+                # Custom labels are this process's job — overlay them on
+                # the worker's built-in labelled text.
+                return _pii_custom.redact_labels(redacted, type_filter)
     text = _normalize_for_pii(text)
 
     analyzer = _pii_loader.try_get_analyzer()
@@ -876,6 +1021,24 @@ def _scan_with_presidio(
     results = _pii_analysis_cache.analyze_cached(
         analyzer, text=text, entities=entities, need_ner=need_ner
     )
+    return _findings_from_results(text, results, type_filter)
+
+
+def _findings_from_results(
+    text: str,
+    results: Sequence[Any],
+    type_filter: list[str] | None,
+) -> list[PIIFinding]:
+    """Build ``PIIFinding``s from raw analyzer spans after overlap resolution.
+
+    Factored out of :func:`_scan_with_presidio` so the exact same
+    post-analysis logic can run on spans produced *elsewhere* — namely by
+    the remote NER worker's ``/v1/pii/analyze`` endpoint, which returns the
+    one analyzer pass as frozen spans so the control plane resolves
+    detection, masking and labelling from a single round trip (one NER pass)
+    instead of one per operation. Byte-identical to the warm local path by
+    construction: same ``_resolve_detections`` / ``_redact_value``.
+    """
     findings: list[PIIFinding] = []
     for decision in _resolve_detections(text, results, type_filter):
         raw = text[decision.start : decision.end]
