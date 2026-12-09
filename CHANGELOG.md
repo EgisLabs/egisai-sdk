@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.94.7] — 2026-12-09
+
+### Fixed
+
+- **PII masking no longer eats a word next to a person's name.** An
+  over-captured PERSON span from the NER model (e.g. a leading "I am" or
+  "my name is", or a trailing greeting) used to be masked whole, so a
+  prompt like `Hi, I am John Smith` came back `Hi, I [name-redacted]` —
+  the word `am` was swallowed. Person spans are now tightened to the name
+  itself before masking: surrounding whitespace and whole-word function
+  words (pronouns, be-verbs, articles, greetings) are trimmed off the
+  edges, and the span can only ever shrink, never grow. Name particles
+  (`van`, `von`, `de`, `la`, …) are preserved. This runs on both the
+  local in-process path and the NER-offload path, so the two stay
+  byte-for-byte identical. Already-tight spans are untouched, so no other
+  verdict changes.
+- **The SDK's remote-governance mask replay is now word-aware.** When the
+  SDK replays the control plane's masking onto the outbound payload
+  (default remote posture, no local model), the before/after diff is now
+  computed on whole words and applied on whitespace boundaries. The old
+  character-level diff could, on adversarial inputs, shift or drop a
+  neighbouring word or match a substring inside an unrelated word (e.g.
+  `ann` inside `banana`); the word-aware replay masks only the entity and
+  never a neighbour, and the leak-free self-check uses the same
+  word-boundary match.
+
 ## [0.94.6] — 2026-12-08
 
 ### Fixed

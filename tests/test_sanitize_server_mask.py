@@ -149,6 +149,53 @@ def test_claude_agent_sdk_input_string_shape() -> None:
     assert _NAME not in payload["input"]
 
 
+@pytest.mark.parametrize(
+    "before, masked",
+    [
+        # The reported shape — "am" must survive the replay.
+        (
+            "Hi, I am John Smith, my SSN is 123-45-6789",
+            "Hi, I am [name-redacted], my SSN is ###-##-####",
+        ),
+        # Two names, each a standalone short word.
+        (
+            "Call Sam and Pam about the plan",
+            "Call [name-redacted] and [name-redacted] about the plan",
+        ),
+        # The raw name is a substring of other words (banana) — a word
+        # boundary replay must NOT touch them.
+        ("ann anna banana", "[name-redacted] anna banana"),
+        # Name at the very start and end.
+        ("John Smith emailed Jane Doe", "[name-redacted] emailed [name-redacted]"),
+        # Deterministic + model-backed in one sentence.
+        (
+            "Contact Maria Lopez at maria@acme.co now",
+            "Contact [name-redacted] at [email-redacted] now",
+        ),
+    ],
+)
+def test_replay_masks_only_the_entities_never_a_neighbour(
+    before: str, masked: str
+) -> None:
+    """The SDK-side replay reproduces the server's masking exactly,
+    without dropping or shifting any neighbouring word."""
+    payload = {"messages": [{"role": "user", "content": before}]}
+    ev: dict = {"_prompt_text_original": before}
+    decision = PolicyDecision(
+        verdict="sanitize",
+        reason_code="pii_sanitized",
+        message="masked",
+        matched_policy="Sanitize PII in prompts",
+        sanitize_types=["person_name", "ssn", "email"],
+        sanitized_text=masked,
+    )
+
+    ok = _apply_sanitization(decision=decision, payload=payload, ev=ev)
+
+    assert ok is True
+    assert payload["messages"][0]["content"] == masked
+
+
 def test_unenforceable_span_fails_closed() -> None:
     # A model-backed span that straddles two text nodes cannot be removed
     # by substring replacement — the outbound payload would still leak it,
