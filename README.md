@@ -136,6 +136,22 @@ What ships is **metadata only**, and it obeys the same privacy contract as every
 
 ---
 
+## Governance mode (remote by default)
+
+From **0.94.0** the SDK evaluates policy **remotely** by default: it ships each captured call to your Egis control plane (`POST /v1/sdk/decision`), which runs the full engine server-side and returns a verdict the SDK enforces. The SDK still makes the provider call itself. Benefits: policy logic is always the latest version (you rarely upgrade the SDK), and the PII model is **not** downloaded into your process.
+
+This stays inside the **first-party boundary** (you + Egis): raw prompt text travels SDK → control plane over TLS — the same trust boundary the inline Gateway uses — and is **never** sent to a third party (an external LLM judge, a logging/analytics vendor). The control plane masks PII before any LLM-backed judge.
+
+Three choices, all supported:
+
+| `governance` | Where decisions run | What leaves your process |
+|---|---|---|
+| `"remote"` (default) | Egis control plane | Raw call text → Egis (first party) over TLS |
+| `"remote"` + `local_pii=True` | Egis control plane | **PII masked in-process first**, then the masked call |
+| `"local"` | In your process | Only post-sanitization audit metadata |
+
+On a control plane too old to support remote decisions the SDK auto-downgrades to `"local"`. On any remote outage it falls back to the local-cache engine — loudly — and a `pii_scan` rule fails **closed** when the local NER model is absent. On-prem works identically with the control plane inside your own network. Use `local_pii=True` or `governance="local"` if you need PII masking to stay fully in-process.
+
 ## How governance fits your call path
 
 Each governed call is evaluated in two phases—once before the model runs and once after it returns—so policies can intervene on either side independently.
@@ -159,7 +175,7 @@ Operators choose the phase in the dashboard when they create or edit a rule, and
 
 A policy can also carry an **`applies_to`** list that scopes it to specific call surfaces (`model`, `tool`, `mcp`); empty means every surface, which is the behavior all rules had before surface scoping existed.
 
-Sensitive pattern detection intended to catch regulated data is performed locally so raw values are not sent to third-party models as part of governance — on **both** the prompt and the response. Intent-oriented policies (`semantic_guard`) are consulted only after the applicable local checks have run on the text that will be judged, and never run at all when a local rule has already refused the call. The same ordering applies to whichever side the operator scoped the rule to.
+Sensitive pattern detection intended to catch regulated data never sends raw values to a third-party model as part of governance — on **both** the prompt and the response. In `local` mode (and under `local_pii=True`) that detection runs in your process; in the default `remote` mode it runs on your Egis control plane (first party, over TLS), which masks PII before any LLM-backed judge. Intent-oriented policies (`semantic_guard`) are consulted only after the applicable detection has run on the text that will be judged, and never run at all when a rule has already refused the call. The same ordering applies to whichever side the operator scoped the rule to.
 
 ---
 
@@ -188,6 +204,8 @@ egisai.init(..., on_block="stub")
 | `app` | `"default"` | Logical application name; appears as an **Agent** in the dashboard for attribution. |
 | `env` | `"production"` | Environment label (for example `staging`, `prod`). Free-form string for your own segmentation. |
 | `base_url` | Hosted control plane | Override only when directed by EgisAI (for example dedicated regions or enterprise deployments). |
+| `governance` | `"remote"` | Where the policy engine runs. `"remote"` (default) evaluates each call on your Egis control plane and enforces the verdict; `"local"` runs the full engine in-process (pre-0.94 behavior). Auto-downgrades to `"local"` against a control plane too old to support it. |
+| `local_pii` | `False` | Remote mode only: `True` keeps `pii_scan` fully in-process (downloads the NER model) so PII is masked before the call is sent to the control plane. |
 | `on_block` | `"raise"` | `"raise"` or `"stub"` — see above. |
 | `semantic_on_outage` | `"allow"` | What `semantic_guard` rules do if the intent judge can't be reached. `"allow"` fails open (preserves availability); `"block"` fails closed (refuses the call when the judge is unreachable). |
 | `refresh_interval_seconds` | `10` | How often to poll for policy updates if live streaming is unavailable. |
@@ -205,6 +223,9 @@ egisai.init(..., on_block="stub")
 |----------|---------|
 | `EGISAI_API_KEY` | SDK API key if not passed as `api_key=`. |
 | `EGISAI_BASE_URL` | Control plane base URL override when supplied by EgisAI. |
+| `EGISAI_GOVERNANCE` | `remote` or `local` — where the policy engine runs if not passed as `governance=`. |
+| `EGISAI_LOCAL_PII` | Set `1` to keep `pii_scan` fully in-process in remote mode. |
+| `EGISAI_DECISION_TIMEOUT_SECS` | Per-call timeout for the remote decision request (default `5`); on timeout the SDK falls back to the local-cache engine. |
 | `EGISAI_GATEWAY` | Set `1` to enable Gateway mode without a code change. |
 | `EGISAI_GATEWAY_ON_OUTAGE` | `local` or `fail` — Gateway-mode behavior when the Gateway is unreachable (see "Gateway mode"). |
 | `EGISAI_STAMP_IDENTITY` | Set `1` to enable identity stamping (`stamp_identity`) without a code change. |

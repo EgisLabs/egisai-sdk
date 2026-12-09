@@ -8,12 +8,26 @@ import egisai
 from egisai._base_url import resolve_platform_base_url
 
 
-def test_cloud_build_defaults_to_app_egisai_co(
+def test_cloud_build_defaults_to_gateway_egisai_co(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Cloud default is the dedicated machine hostname (0.94.2)."""
     monkeypatch.setattr(egisai, "__onprem_build__", False)
     monkeypatch.delenv("EGISAI_BASE_URL", raising=False)
-    assert resolve_platform_base_url(None) == "https://app.egisai.co"
+    assert resolve_platform_base_url(None) == "https://gateway.egisai.co"
+
+
+def test_cloud_build_still_accepts_explicit_app_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``app.egisai.co`` keeps working when passed explicitly (PoC /
+    older SDKs) — it is only the *default* that moved to the gateway host."""
+    monkeypatch.setattr(egisai, "__onprem_build__", False)
+    monkeypatch.delenv("EGISAI_BASE_URL", raising=False)
+    assert (
+        resolve_platform_base_url("https://app.egisai.co")
+        == "https://app.egisai.co"
+    )
 
 
 def test_onprem_build_requires_base_url(
@@ -53,10 +67,23 @@ def test_onprem_build_refuses_eu_cloud_host(
         resolve_platform_base_url("https://es.app.egisai.co")
 
 
+def test_onprem_build_refuses_gateway_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The new machine hostnames (US + EU) are cloud hosts too, so an
+    on-prem build must refuse them."""
+    monkeypatch.setattr(egisai, "__onprem_build__", True)
+    for host in ("https://gateway.egisai.co", "https://gateway.eu.egisai.co"):
+        with pytest.raises(RuntimeError, match="must not use the cloud host"):
+            resolve_platform_base_url(host)
+
+
 def test_eu_host_is_recognized_as_cloud() -> None:
     from egisai._base_url import _CLOUD_HOSTS
 
     assert "es.app.egisai.co" in _CLOUD_HOSTS
+    assert "gateway.egisai.co" in _CLOUD_HOSTS
+    assert "gateway.eu.egisai.co" in _CLOUD_HOSTS
 
 
 def test_onprem_build_reads_env(

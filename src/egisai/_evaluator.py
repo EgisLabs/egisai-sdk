@@ -336,6 +336,405 @@ def _close_injection_blocker() -> None:
     _injection_blocker = None
 
 
+# ── Remote governance (0.94.0) ──────────────────────────────────────
+#
+# In the default ``governance="remote"`` posture the SDK ships each
+# captured call to ``POST /v1/sdk/decision`` and enforces the control
+# plane's verdict. Policy logic is always the latest version and the
+# NER model is not downloaded locally. The SDK still makes the provider
+# call itself and still owns audit shipping. On any outage the SDK falls
+# back to the local-cache engine — loudly, never silently — and a
+# ``pii_scan`` rule in scope fails CLOSED when the local NER model is
+# absent (the default remote posture). ``local_pii=True`` keeps
+# ``pii_scan`` fully in-process so raw PII never leaves the process.
+_remote_governor: Any = None
+_remote_governor_lock = threading.Lock()
+_decision_fallbacks = 0
+_decision_fallback_lock = threading.Lock()
+#: Wall-clock of the last fallback telemetry we shipped, and how many
+#: fallbacks that report covered, so a sustained outage refreshes the
+#: dashboard signal (instead of going stale after the first event)
+#: without a per-call network flood.
+_decision_fallback_last_sent = 0.0
+_decision_fallback_last_count = 0
+#: Minimum gap between fallback telemetry posts (seconds). Overridable
+#: for tests via ``EGISAI_FALLBACK_TELEMETRY_SECONDS``.
+_FALLBACK_TELEMETRY_MIN_GAP = 60.0
+
+
+def decision_fallback_total() -> int:
+    """How many governed calls fell back to local after a remote outage."""
+    with _decision_fallback_lock:
+        return _decision_fallbacks
+
+
+def _note_decision_fallback(detail: str) -> None:
+    global _decision_fallbacks
+    with _decision_fallback_lock:
+        _decision_fallbacks += 1
+        total = _decision_fallbacks
+    # Loud by design (sdk-design-philosophy rule 5): the call is being
+    # served, but governed by the local cache rather than the control
+    # plane. An operator must see this without debug logging.
+    LOGGER.warning(
+        "[egisai] remote governance unreachable (%s) — governing this call "
+        "in-process from the local policy cache (fallbacks=%d). A pii_scan "
+        "rule in scope fails CLOSED when the local NER model is absent.",
+        detail,
+        total,
+    )
+    # Surface the fallback on the dashboard (Admin → SDK warnings AND
+    # Admin Health) so degradation is never silent. Fire-and-forget on a
+    # daemon thread so the governance hot path never pays the telemetry
+    # round-trip. We report the FIRST fallback immediately, then at most
+    # once per ``_FALLBACK_TELEMETRY_MIN_GAP`` while the outage persists —
+    # so a sustained outage keeps the signal fresh (it no longer goes
+    # stale after one event) without flooding the channel on a hot loop.
+    _maybe_dispatch_fallback_telemetry(detail, total)
+
+
+def _maybe_dispatch_fallback_telemetry(detail: str, total: int) -> None:
+    global _decision_fallback_last_sent, _decision_fallback_last_count
+    gap = _FALLBACK_TELEMETRY_MIN_GAP
+    env = os.getenv("EGISAI_FALLBACK_TELEMETRY_SECONDS")
+    if env:
+        try:
+            gap = max(0.0, float(env))
+        except ValueError:
+            pass
+    now = time.time()
+    with _decision_fallback_lock:
+        due = (
+            _decision_fallback_last_sent == 0.0
+            or (now - _decision_fallback_last_sent) >= gap
+        )
+        if not due:
+            return
+        since_last = total - _decision_fallback_last_count
+        _decision_fallback_last_sent = now
+        _decision_fallback_last_count = total
+    _dispatch_fallback_telemetry(detail, total=total, since_last=since_last)
+
+
+def _dispatch_fallback_telemetry(
+    detail: str, *, total: int = 1, since_last: int = 1
+) -> None:
+    def _send() -> None:
+        try:
+            from egisai._backend import post_startup_warning
+            from egisai._remote_governance import RemoteOutage
+
+            # Carry the cumulative count + how many calls this report
+            # covers so the dashboard can show the true blast radius of a
+            # sustained outage, not just "it happened once".
+            summary = (
+                f"{detail} (fallbacks={total}, +{since_last} since last report)"
+            )
+            post_startup_warning(
+                "remote_governance_fallback", RemoteOutage(summary)
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        threading.Thread(
+            target=_send,
+            name="egisai-decision-fallback-telemetry",
+            daemon=True,
+        ).start()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _remote_active() -> bool:
+    """True when this process should route decisions to the control plane."""
+    cfg = get_config_optional()
+    return (
+        cfg is not None
+        and cfg.governance == "remote"
+        and cfg.remote_governance_supported
+    )
+
+
+def _get_remote_governor() -> Any:
+    """Lazy process-wide ``RemoteGovernor``. ``None`` until init() ran."""
+    global _remote_governor
+    if _remote_governor is not None:
+        return _remote_governor
+    cfg = get_config_optional()
+    if cfg is None:
+        return None
+    with _remote_governor_lock:
+        if _remote_governor is None:
+            from egisai._remote_governance import RemoteGovernor
+
+            _remote_governor = RemoteGovernor(
+                platform_api_key=cfg.api_key,
+                platform_base_url=cfg.base_url,
+                org_id=cfg.org_id,
+                timeout_secs=cfg.decision_timeout_seconds,
+            )
+    return _remote_governor
+
+
+def _close_remote_governor() -> None:
+    """Called from shutdown(). Idempotent."""
+    global _remote_governor
+    if _remote_governor is not None:
+        try:
+            _remote_governor.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _remote_governor = None
+
+
+def _local_ner_available() -> bool:
+    """True when local PII NER can run (warm model, or a remote NER engine)."""
+    try:
+        from egisai.policy import _pii_loader
+        from egisai.policy.pii import get_remote_engine
+
+        if get_remote_engine() is not None:
+            return True
+        return _pii_loader.is_settled() and _pii_loader.last_error() is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _fallback_pii_fail_closed(rules: list) -> bool:
+    """On a remote outage, a ``pii_scan`` rule with no local NER blocks.
+
+    The default remote posture does not download the NER model, so an
+    outage must refuse the call rather than run PII detection regex-only
+    and silently miss names / addresses / GDPR special-category text.
+    """
+    return _has_active_pii_rule(rules) and not _local_ner_available()
+
+
+def _mask_text_local(text: str, types: tuple[str, ...] | list[str]) -> str:
+    """Best-effort local PII mask of ``text`` for ``local_pii`` pre-pass."""
+    try:
+        from egisai.policy.pii import sanitize as pii_sanitize
+
+        masked, _ = pii_sanitize(text, types=list(types) or None)
+        return masked
+    except Exception:  # noqa: BLE001
+        return text
+
+
+def _guard_remote_sanitize(decision: PolicyDecision) -> PolicyDecision:
+    """Keep default-remote sanitize leak-free.
+
+    In the default remote posture (no ``local_pii``) the NER model is
+    not present, so a ``sanitize`` verdict that needs model-backed
+    masking (``person_name`` / ``address`` / …) cannot be applied to the
+    outbound payload locally. Rather than forward under-masked PII to the
+    provider, fail CLOSED with an actionable message. Deterministic types
+    (SSN / card / IBAN / email / phone / api_key) mask locally with regex
+    and pass through unchanged.
+    """
+    if decision.verdict != "sanitize":
+        return decision
+    cfg = get_config_optional()
+    if cfg is not None and cfg.local_pii:
+        return decision
+    try:
+        from egisai.policy import pii as _pii
+
+        needs_ner = _pii._needs_ner(list(decision.sanitize_types) or None)
+    except Exception:  # noqa: BLE001
+        needs_ner = True
+    if not needs_ner:
+        return decision
+    from egisai.policy.engine import MatchedPolicyRecord
+
+    message = (
+        "PII sanitize needs model-backed detection that is not available "
+        "locally in remote governance mode. Enable local_pii=True (downloads "
+        "the NER model) or set the policy action to 'block'. This call was "
+        "refused rather than forwarded with unmasked PII."
+    )
+    rec = MatchedPolicyRecord(
+        name=decision.matched_policy or "PII sanitize",
+        type="pii_scan",
+        verdict="block",
+        reason_code="pii_sanitize_requires_local_ner",
+        message=message,
+    )
+    return PolicyDecision.deny(
+        reason_code="pii_sanitize_requires_local_ner",
+        message=message,
+        matched_policy=rec.name,
+        matched_policies=(rec,),
+    )
+
+
+_VERDICT_ORDER = {
+    "allow": 0,
+    "flag": 1,
+    "sanitize": 2,
+    "pending_approval": 3,
+    "block": 4,
+}
+
+
+def _merge_remote_decision(
+    pii_decision: PolicyDecision | None, remote: PolicyDecision
+) -> PolicyDecision:
+    """Merge a local ``local_pii`` sanitize decision with the remote one.
+
+    Precedence ``block > pending_approval > sanitize > flag > allow``.
+    The PII sanitize types from the local pass are preserved so the
+    patch masks the provider payload for PII even though the control
+    plane only saw the already-masked text.
+    """
+    if pii_decision is None or pii_decision.verdict == "allow":
+        return remote
+    if remote.verdict == "block":
+        return remote
+    primary = (
+        remote
+        if _VERDICT_ORDER.get(remote.verdict, 0)
+        >= _VERDICT_ORDER.get(pii_decision.verdict, 0)
+        else pii_decision
+    )
+    types = list(pii_decision.sanitize_types)
+    for t in remote.sanitize_types:
+        if t not in types:
+            types.append(t)
+    matched = tuple(pii_decision.matched_policies) + tuple(
+        remote.matched_policies
+    )
+    return PolicyDecision(
+        verdict=primary.verdict,
+        reason_code=primary.reason_code,
+        message=primary.message,
+        matched_policy=(
+            primary.matched_policy or (matched[0].name if matched else None)
+        ),
+        matched_policies=matched,
+        sanitize_types=types,
+        sanitize_mask_char=pii_decision.sanitize_mask_char,
+    )
+
+
+def _evaluate_remote_input(
+    call: InputCall, rules: list, agent_id: str
+) -> PolicyDecision:
+    """Input-side remote evaluation. Raises ``RemoteOutage`` on outage."""
+    from egisai._policy_cache import get_etag
+    from egisai._remote_governance import DecisionRequest, RemoteOutage
+
+    governor = _get_remote_governor()
+    if governor is None:
+        raise RemoteOutage("no-governor")
+    cfg = get_config_optional()
+    identity = get_context()
+    text = call.prompt_text
+    pii_decision: PolicyDecision | None = None
+    pii_rules = [r for r in rules if getattr(r, "type", None) == "pii_scan"]
+    if cfg is not None and cfg.local_pii and pii_rules:
+        ctx = PolicyContext(
+            tenant=call.tenant or "",
+            model=call.model,
+            prompt_text=call.prompt_text,
+            prompt_chars=len(call.prompt_text),
+            stream=call.stream,
+            agent_id=agent_id,
+            hook=call.hook,
+            attachments=tuple(call.attachments),
+        )
+        try:
+            pii_decision = evaluate_policies(
+                pii_rules, ctx, surfaces=call.surfaces
+            )
+        except Exception:  # noqa: BLE001
+            pii_decision = None
+        if pii_decision is not None and pii_decision.verdict == "block":
+            _record_limits_usage(call.surfaces, agent_id, "block")
+            return pii_decision
+        if pii_decision is not None and pii_decision.verdict == "sanitize":
+            text = _mask_text_local(
+                call.prompt_text, pii_decision.sanitize_types
+            )
+    req = DecisionRequest(
+        phase="input",
+        model=call.model,
+        text=text,
+        surfaces=tuple(call.surfaces),
+        hook=call.hook,
+        policy_etag=get_etag(),
+        agent_id=agent_id,
+        user_role=identity.user_role or "",
+        end_user_id=identity.end_user_id or "",
+        stream=call.stream,
+    )
+    decision = _guard_remote_sanitize(governor.decide(req))
+    merged = _merge_remote_decision(pii_decision, decision)
+    _record_limits_usage(call.surfaces, agent_id, merged.verdict)
+    return merged
+
+
+def _evaluate_remote_output(
+    call: OutputCall, rules: list, agent_id: str
+) -> PolicyDecision:
+    """Output-side remote evaluation. Raises ``RemoteOutage`` on outage."""
+    from egisai._policy_cache import get_etag
+    from egisai._remote_governance import DecisionRequest, RemoteOutage
+
+    governor = _get_remote_governor()
+    if governor is None:
+        raise RemoteOutage("no-governor")
+    cfg = get_config_optional()
+    identity = get_context()
+    text = call.text
+    pii_decision: PolicyDecision | None = None
+    pii_rules = [r for r in rules if getattr(r, "type", None) == "pii_scan"]
+    if cfg is not None and cfg.local_pii and pii_rules:
+        ctx = OutputPolicyContext(
+            tenant=call.tenant or "",
+            model=call.model,
+            text=call.text,
+            tool_names=list(call.tool_names),
+            tool_calls=list(call.tool_calls),
+            mcp_targets=list(call.mcp_targets),
+            stream=call.stream,
+            allow_sanitize=call.allow_sanitize,
+            user_role=identity.user_role or "",
+            end_user_id=identity.end_user_id or "",
+            user_id=identity.user_id or "",
+            hook=call.hook,
+            attachments=tuple(call.attachments),
+        )
+        try:
+            pii_decision = evaluate_output_policies(
+                pii_rules, ctx, surfaces=call.surfaces
+            )
+        except Exception:  # noqa: BLE001
+            pii_decision = None
+        if pii_decision is not None and pii_decision.verdict == "block":
+            return pii_decision
+        if pii_decision is not None and pii_decision.verdict == "sanitize":
+            text = _mask_text_local(call.text, pii_decision.sanitize_types)
+    req = DecisionRequest(
+        phase="output",
+        model=call.model,
+        text=text,
+        surfaces=tuple(call.surfaces),
+        hook=call.hook,
+        policy_etag=get_etag(),
+        agent_id=agent_id,
+        tool_calls=tuple(call.tool_calls),
+        tool_names=tuple(call.tool_names),
+        mcp_targets=tuple(call.mcp_targets),
+        user_role=identity.user_role or "",
+        end_user_id=identity.end_user_id or "",
+        stream=call.stream,
+    )
+    decision = _guard_remote_sanitize(governor.decide(req))
+    return _merge_remote_decision(pii_decision, decision)
+
+
 @dataclass(frozen=True)
 class InputCall:
     """Captures the input side of a model call before it goes upstream."""
@@ -706,6 +1105,22 @@ def evaluate(call: InputCall) -> PolicyDecision:
         # Org HAS policies, just none scoped to this agent — a real,
         # synced state. Always allow; never the outage path.
         return PolicyDecision.allow()
+    # Remote governance (0.94.0): ship the call to the control plane and
+    # enforce its verdict. On an outage, fall through to the local-cache
+    # engine below — loudly — with ``pii_scan`` failing CLOSED when the
+    # local NER model is absent.
+    if _remote_active():
+        from egisai._remote_governance import RemoteOutage
+
+        try:
+            return _evaluate_remote_input(call, rules, agent_id)
+        except RemoteOutage as exc:
+            _note_decision_fallback(
+                getattr(exc, "detail", exc.__class__.__name__)
+            )
+            if _fallback_pii_fail_closed(rules):
+                return _pii_engine_unavailable_decision()
+            # else: fall through to the in-process cache engine.
     # First-call gate: if the analyzer is still warming and a
     # ``pii_scan`` rule is scoped to this call, briefly wait. After
     # this returns the analyzer is either warm OR we've decided to
@@ -776,6 +1191,19 @@ def evaluate_output(call: OutputCall) -> PolicyDecision:
     rules = _scope_filter(rules, agent_id)
     if not rules:
         return PolicyDecision.allow()
+    # Remote governance (0.94.0): mirror the input side.
+    if _remote_active():
+        from egisai._remote_governance import RemoteOutage
+
+        try:
+            return _evaluate_remote_output(call, rules, agent_id)
+        except RemoteOutage as exc:
+            _note_decision_fallback(
+                getattr(exc, "detail", exc.__class__.__name__)
+            )
+            if _fallback_pii_fail_closed(rules):
+                return _pii_engine_unavailable_decision()
+            # else: fall through to the in-process cache engine.
     # Same first-call gate as ``evaluate`` — covers frameworks (e.g.
     # ``claude_agent_sdk``) where the first patched entry point is the
     # output / tool-result hook rather than the model-call entrypoint.

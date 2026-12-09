@@ -32,12 +32,24 @@ Public API (stable):
 """
 from __future__ import annotations
 
+import io
 import logging
 import os
+import zipfile
 from dataclasses import dataclass
 from typing import Protocol
 
 LOGGER = logging.getLogger("egisai.policy.files")
+
+# Formats whose bytes are a ZIP container we can walk when
+# ``expand_archives`` is on. Office formats (docx/xlsx/pptx) are ZIP
+# under the hood too but are legitimate single documents, so they are
+# deliberately NOT expanded — only true archives are.
+_ARCHIVE_FORMATS = frozenset({"zip", "jar"})
+# Zip-bomb guards for archive expansion: cap the entry count and the
+# total uncompressed size we are willing to account for before refusing.
+_MAX_ARCHIVE_ENTRIES = 4096
+_MAX_ARCHIVE_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MB uncompressed
 
 
 # ── Public dataclasses ──────────────────────────────────────────────
@@ -209,6 +221,14 @@ def evaluate(
       ⇒ inspect every file that carries bytes
     * ``on_error``         — ``"block"`` (default, fail closed) or
       ``"allow"`` when the content engine errors
+    * ``expand_archives``  — (opt-in, default off) walk ZIP/JAR archives
+      that carry bytes and apply the Tier-1 format/size rules to each
+      nested entry. A corrupt archive or a zip-bomb (too many entries /
+      too much uncompressed data) fails closed. One level deep.
+    * ``require_content_scan`` — (opt-in, default off) when no content
+      engine is installed, refuse any file that would have been
+      inspected instead of silently skipping Tier 2. Turns the content
+      tier from best-effort into mandatory for air-gapped deployments.
     * ``message``          — override the operator-facing block message
 
     Returns the first :class:`FileFinding` that blocks, or ``None`` when
@@ -258,17 +278,40 @@ def evaluate(
                 or f"Blocked: {label} is too large ({mb:.1f} MB).",
             )
 
-    # ── Tier 2: content inspection (OCR + parse + scan) via engine ──
-    engine = _remote_engine
-    if engine is None:
-        return None
+    # ── Tier 1.5: archive expansion (opt-in, deterministic, no network) ──
+    if config.get("expand_archives") is True:
+        finding = _scan_archives(
+            attachments, blocked, allowed, max_size, custom_message
+        )
+        if finding is not None:
+            return finding
 
+    # ── Tier 2: content inspection (OCR + parse + scan) via engine ──
     to_inspect = [
         att
         for att in attachments
         if att.content is not None
         and (not inspect or (att.fmt or normalize_format(att.name, att.mime)) in inspect)
     ]
+
+    engine = _remote_engine
+    if engine is None:
+        # Opt-in: no engine installed but the operator mandated a content
+        # scan ⇒ refuse rather than forward un-inspected bytes.
+        if config.get("require_content_scan") is True and to_inspect:
+            first = to_inspect[0]
+            return FileFinding(
+                name=first.name,
+                fmt=first.fmt,
+                reason_code="file_scan_unavailable",
+                message=custom_message
+                or (
+                    "Blocked: file content could not be verified (no "
+                    "content-inspection engine available)."
+                ),
+            )
+        return None
+
     if not to_inspect:
         return None
 
@@ -314,4 +357,93 @@ def evaluate(
                 message=f"{custom_message} {f.message}",
             )
         return f
+    return None
+
+
+def _scan_archives(
+    attachments: list[Attachment] | tuple[Attachment, ...],
+    blocked: set[str],
+    allowed: set[str],
+    max_size: int | None,
+    custom_message: str | None,
+) -> FileFinding | None:
+    """Walk ZIP/JAR archives and apply Tier-1 rules to nested entries.
+
+    Deterministic and local — just reads the central directory, never
+    extracts bytes to disk. Fails closed on a corrupt archive or a
+    zip-bomb (entry count / uncompressed-size caps). One level deep: a
+    nested archive is checked by its own extension via ``blocked`` /
+    ``allowed`` but not recursively expanded (bounded work on untrusted
+    input).
+    """
+    for att in attachments:
+        fmt = att.fmt or normalize_format(att.name, att.mime)
+        if fmt not in _ARCHIVE_FORMATS or att.content is None:
+            continue
+        label = att.name or f"a .{fmt} archive"
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(att.content))
+            infos = zf.infolist()
+        except Exception:  # noqa: BLE001 — unreadable archive ⇒ fail closed
+            return FileFinding(
+                name=att.name,
+                fmt=fmt,
+                reason_code="file_archive_unreadable",
+                message=custom_message
+                or f"Blocked: {label} could not be read and verified.",
+            )
+        if len(infos) > _MAX_ARCHIVE_ENTRIES:
+            return FileFinding(
+                name=att.name,
+                fmt=fmt,
+                reason_code="file_archive_too_many_entries",
+                message=custom_message
+                or f"Blocked: {label} contains too many entries to verify.",
+            )
+        total = 0
+        for info in infos:
+            if info.is_dir():
+                continue
+            total += int(info.file_size or 0)
+            if total > _MAX_ARCHIVE_TOTAL_BYTES:
+                return FileFinding(
+                    name=att.name,
+                    fmt=fmt,
+                    reason_code="file_archive_too_large",
+                    message=custom_message
+                    or f"Blocked: {label} expands to too much data to verify.",
+                )
+            nested_fmt = normalize_format(info.filename)
+            nlabel = f"{info.filename} inside {label}"
+            if blocked and nested_fmt in blocked:
+                return FileFinding(
+                    name=info.filename,
+                    fmt=nested_fmt,
+                    reason_code="file_format_blocked",
+                    message=custom_message
+                    or (
+                        f"Blocked: the file type .{nested_fmt} is not "
+                        f"permitted ({nlabel})."
+                    ),
+                )
+            if allowed and nested_fmt not in allowed:
+                return FileFinding(
+                    name=info.filename,
+                    fmt=nested_fmt,
+                    reason_code="file_format_not_allowed",
+                    message=custom_message
+                    or (
+                        f"Blocked: {nlabel} is a .{nested_fmt or 'unknown'} "
+                        "file, which is not on the allowed list."
+                    ),
+                )
+            if max_size is not None and int(info.file_size or 0) > max_size:
+                mb = int(info.file_size or 0) / (1024 * 1024)
+                return FileFinding(
+                    name=info.filename,
+                    fmt=nested_fmt,
+                    reason_code="file_too_large",
+                    message=custom_message
+                    or f"Blocked: {nlabel} is too large ({mb:.1f} MB).",
+                )
     return None

@@ -50,6 +50,20 @@ LOGGER = logging.getLogger("egisai")
 _init_lock = threading.RLock()
 
 
+def _safe_decision_fallback_total() -> int:
+    """How many governed calls fell back to local after a remote outage.
+
+    Read from the evaluator's counter; never raises (diagnostics must
+    stay side-effect-free even if the evaluator module is mid-import).
+    """
+    try:
+        from egisai._evaluator import decision_fallback_total
+
+        return decision_fallback_total()
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def init(
     *,
     api_key: str | None = None,
@@ -70,6 +84,8 @@ def init(
     auto_describe: bool | None = None,
     gateway: bool | None = None,
     gateway_on_outage: str | None = None,
+    governance: str | None = None,
+    local_pii: bool | None = None,
     stamp_identity: bool | None = None,
     cloud_identity: bool | None = None,
     quiet: bool = False,
@@ -95,9 +111,29 @@ def init(
         Free-form environment label (``"dev"``, ``"staging"``, ``"prod"``).
     base_url
         Override the platform URL. Cloud builds default to
-        ``EGISAI_BASE_URL`` or ``https://app.egisai.co``. On-prem builds
+        ``EGISAI_BASE_URL`` or ``https://gateway.egisai.co`` (the
+        dedicated machine hostname). ``https://app.egisai.co`` still works
+        when passed explicitly. On-prem builds
         (``egisai.__onprem_build__``) **require** an explicit
         ``base_url`` or ``EGISAI_BASE_URL`` and refuse the cloud host.
+    governance
+        Where the policy engine runs. ``"remote"`` (default, 0.94.0+)
+        ships each captured call to the control plane
+        (``POST /v1/sdk/decision``) and enforces the returned verdict —
+        policy logic stays latest and the NER model is NOT downloaded
+        locally. ``"local"`` runs the full engine in-process (the
+        pre-0.94 behavior). If the control plane does not advertise the
+        ``remote_governance`` capability (older backend), the SDK
+        automatically downgrades to ``"local"``. On any remote outage the
+        SDK falls back to the local-cache engine — loudly — with
+        ``pii_scan`` failing CLOSED when the local NER model is absent.
+        Falls back to ``EGISAI_GOVERNANCE``.
+    local_pii
+        Remote mode only. When ``True``, ``pii_scan`` runs fully
+        in-process (downloads the NER model) so PII is masked locally
+        **before** the call is sent to the control plane; everything
+        else is still evaluated remotely. Default ``False``. Falls back
+        to ``EGISAI_LOCAL_PII``.
     on_block
         ``"raise"`` (default) — raise ``PermissionError`` when a policy
         denies a call. ``"stub"`` — return a framework-shaped "blocked"
@@ -335,6 +371,32 @@ def init(
                 f"got {resolved_gateway_on_outage!r}"
             )
 
+        # ``governance`` resolves explicit kwarg → env var → default
+        # "remote" (0.94.0). On-prem AND cloud both default to remote —
+        # the control plane runs the latest engine server-side. Forced
+        # to "local" later if the handshake shows the backend lacks the
+        # ``remote_governance`` capability (staged-rollout safety).
+        resolved_governance = (
+            governance
+            or os.getenv("EGISAI_GOVERNANCE")
+            or "remote"
+        ).strip().lower()
+        if resolved_governance not in ("remote", "local"):
+            raise ValueError(
+                f"governance must be 'remote' or 'local', "
+                f"got {resolved_governance!r}"
+            )
+        # ``local_pii`` resolves explicit kwarg → env var → default
+        # False, mirroring ``auto_describe``'s falsey-spelling parse.
+        if local_pii is None:
+            env_local_pii = os.getenv("EGISAI_LOCAL_PII")
+            resolved_local_pii = (
+                env_local_pii is not None
+                and env_local_pii.strip().lower() in ("1", "true", "yes", "on")
+            )
+        else:
+            resolved_local_pii = bool(local_pii)
+
         # ``auto_describe`` resolves explicit kwarg → env var → default
         # True. The env var accepts the usual falsey spellings so an
         # operator can flip it off per-deploy without code changes.
@@ -414,6 +476,8 @@ def init(
             stamp_identity=resolved_stamp_identity,
             gateway_mode=resolved_gateway,
             gateway_on_outage=resolved_gateway_on_outage,  # type: ignore[arg-type]
+            governance=resolved_governance,  # type: ignore[arg-type]
+            local_pii=resolved_local_pii,
         )
         set_config(cfg)
         # A fresh init() starts a fresh fallback tally — the counter
@@ -439,11 +503,21 @@ def init(
                 rt_blob = collect_runtime_fingerprint(sdk_version=__version__)
             except Exception:  # noqa: BLE001
                 rt_blob = None
+            # Governance mode (0.94.0). On a backend new enough to have
+            # the agents.governance_mode column, remote is always
+            # supported, so the requested label equals the effective
+            # one; an older backend without the column ignores the key.
+            _hs_gov_mode = (
+                "local"
+                if resolved_governance == "local"
+                else ("remote+local_pii" if resolved_local_pii else "remote")
+            )
             hs = handshake(
                 app=app,
                 env=env,
                 sdk_version=__version__,
                 runtime=rt_blob,
+                governance_mode=_hs_gov_mode,
             )
             # The handshake response carries an org-level ``features``
             # map (override-aware) so the SDK learns which paid add-ons
@@ -454,6 +528,21 @@ def init(
             features: dict[str, Any] = (
                 raw_features if isinstance(raw_features, dict) else {}
             )
+            # Remote-governance capability (0.94.0). The backend
+            # advertises ``features.remote_governance`` once it serves
+            # ``POST /v1/sdk/decision``. If the requested mode is remote
+            # but the control plane is too old to support it, fall back
+            # to the in-process engine so a staged rollout never breaks.
+            remote_supported = bool(features.get("remote_governance"))
+            effective_governance = resolved_governance
+            if resolved_governance == "remote" and not remote_supported:
+                effective_governance = "local"
+                LOGGER.warning(
+                    "[egisai] control plane does not advertise the "
+                    "remote_governance capability — running the policy "
+                    "engine in-process (governance='local'). Upgrade the "
+                    "Egis backend to enable remote governance.",
+                )
             cfg = update_config(
                 org_id=hs.get("org_id"),
                 agent_id=hs.get("agent_id"),
@@ -461,6 +550,8 @@ def init(
                 smart_routing_enabled=bool(
                     features.get("smart_model_routing")
                 ),
+                governance=effective_governance,
+                remote_governance_supported=remote_supported,
             )
             # Seed the routing client's enablement hint so entitled
             # orgs route from call #1 and everyone else stays fully
@@ -619,6 +710,19 @@ def init(
 
         start_logger()
         start_refresher()
+        # NER download gating (0.94.0). In the default remote posture the
+        # control plane evaluates PII server-side, so the SDK does NOT
+        # download or warm the ~750 MB local model. We only warm it when
+        # PII will be evaluated IN-PROCESS: either ``local_pii`` is set
+        # (remote mode, PII kept local), or the effective governance is
+        # local (offline engine), or the on-prem remote engine was
+        # already installed above (prime short-circuits in that case).
+        # A remote-but-unsupported/offline process also warms it, because
+        # the evaluator will fall back to the local engine.
+        _remote_effective = (
+            cfg.governance == "remote" and cfg.remote_governance_supported
+        )
+        _need_local_ner = cfg.local_pii or not _remote_effective
         # Kick off Presidio + spaCy NER warm-up in a daemon thread.
         # Idempotent. Until the analyzer is ready (1–3 s after import,
         # plus a one-time ~750 MB download on first install), the PII
@@ -627,7 +731,8 @@ def init(
         # PII protection is **never** off — only the NER-derived
         # entities (names, addresses, GDPR special-category text)
         # are temporarily unavailable while the model loads.
-        _pii_loader.prime_analyzer_async(quiet=quiet)
+        if _need_local_ner:
+            _pii_loader.prime_analyzer_async(quiet=quiet)
         atexit.register(shutdown)
 
         if not quiet:
@@ -644,9 +749,16 @@ def init(
                 outage = (
                     " on_outage=block" if cfg.on_outage == "block" else ""
                 )
+                # Governance mode (0.94.0): remote = engine runs on the
+                # control plane; remote+local_pii = PII local, rest remote;
+                # local = full in-process engine.
+                if cfg.governance == "remote" and cfg.remote_governance_supported:
+                    gov = " governance=remote+local_pii" if cfg.local_pii else " governance=remote"
+                else:
+                    gov = " governance=local"
                 print(
                     f"✓ [egisai] active — app={cfg.app} env={cfg.env} "
-                    f"on_block={cfg.on_block}{outage}{mode} "
+                    f"on_block={cfg.on_block}{outage}{gov}{mode} "
                     f"integrations=[{integrations}] "
                     f"policies={rules_count}",
                     flush=True,
@@ -693,6 +805,12 @@ def shutdown() -> None:
         from egisai._evaluator import _close_semantic_blocker
 
         _close_semantic_blocker()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from egisai._evaluator import _close_remote_governor
+
+        _close_remote_governor()
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -750,6 +868,14 @@ def diagnostics() -> dict[str, object]:
             "gateway_mode": cfg.gateway_mode,
             "gateway_on_outage": cfg.gateway_on_outage,
             "gateway_fallback_total": _gateway_mod.fallback_total(),
+            "governance_mode": (
+                ("remote_local_pii" if cfg.local_pii else "remote")
+                if (cfg.governance == "remote" and cfg.remote_governance_supported)
+                else "local"
+            ),
+            "local_pii": cfg.local_pii,
+            "remote_governance_supported": cfg.remote_governance_supported,
+            "decision_fallback_total": _safe_decision_fallback_total(),
             "semantic_on_outage": cfg.semantic_on_outage,
             "on_outage": cfg.on_outage,
             "policy_synced": has_synced(),

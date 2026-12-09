@@ -64,8 +64,128 @@ translation table is built once at import.
 
 from __future__ import annotations
 
+import hashlib
 import re
+import threading
 import unicodedata
+from collections import OrderedDict
+from collections.abc import Callable
+
+# Normalization memo — why it exists
+# ----------------------------------
+# The same prompt is normalized once per detector family within a single
+# decision (the injection pre-filter, every PII recognizer, the
+# harmful-content patterns, each custom operator regex), so the input hot
+# path re-runs the identical NFKC + homoglyph + per-character fold over
+# the same string many times. Memoizing collapses those to one pass with
+# zero change in output — the transforms are pure functions of their
+# inputs.
+#
+# Why a custom cache and not ``functools.lru_cache``
+# --------------------------------------------------
+# ``lru_cache`` would retain the **raw prompt** as the dict key and has no
+# notion of a byte budget. For a PII-governance product neither is
+# acceptable, so ``_BoundedNormCache`` below:
+#
+#   * keys on a BLAKE2b digest of the input, never the raw text, so a
+#     prompt is never held as a lookup key;
+#   * is bounded by BOTH a max entry count AND a max total value size in
+#     bytes, evicting least-recently-used entries when either is
+#     exceeded, so memory can't grow with traffic;
+#   * is thread-safe (an explicit lock guards every mutation), because the
+#     SDK normalizes on whatever thread the host call arrives on;
+#   * never logs keys or values — it is a process-local performance aid,
+#     not an audit record.
+#
+# Collision safety: a 16-byte (128-bit) BLAKE2b digest makes an
+# accidental key collision (which would return a wrong normalized string)
+# cryptographically infeasible.
+_NORM_CACHE_MAX_ENTRIES = 256
+_NORM_CACHE_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB of normalized text per cache
+
+
+class _BoundedNormCache:
+    """Thread-safe, hash-keyed, doubly-bounded LRU for normalization.
+
+    Bounds are enforced on every insert: the least-recently-used entry is
+    dropped while either ``len(entries) > max_entries`` or
+    ``total_value_bytes > max_bytes``. The pure normalization callable is
+    invoked outside the lock (it touches no shared state), so concurrent
+    misses for the same input simply recompute the identical result and
+    the first writer wins — the bytes counter is never double-charged.
+    """
+
+    __slots__ = ("_max_entries", "_max_bytes", "_lock", "_store", "_bytes",
+                 "hits", "misses")
+
+    def __init__(self, max_entries: int, max_bytes: int) -> None:
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._store: OrderedDict[bytes, str] = OrderedDict()
+        self._bytes = 0
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def _key(text: str, salt: bytes) -> bytes:
+        h = hashlib.blake2b(digest_size=16)
+        if salt:
+            h.update(salt)
+        h.update(text.encode("utf-8", "surrogatepass"))
+        return h.digest()
+
+    def get_or_compute(
+        self, text: str, compute: Callable[[str], str], *, salt: bytes = b""
+    ) -> str:
+        key = self._key(text, salt)
+        with self._lock:
+            val = self._store.get(key)
+            if val is not None:
+                self._store.move_to_end(key)
+                self.hits += 1
+                return val
+            self.misses += 1
+        # Compute OUTSIDE the lock — normalization is a pure function, so a
+        # racing duplicate computation is harmless and never blocks peers.
+        result = compute(text)
+        with self._lock:
+            if key not in self._store:
+                self._store[key] = result
+                self._store.move_to_end(key)
+                self._bytes += len(result)
+                self._evict_locked()
+        return result
+
+    def _evict_locked(self) -> None:
+        store = self._store
+        while store and (
+            len(store) > self._max_entries or self._bytes > self._max_bytes
+        ):
+            _, dropped = store.popitem(last=False)
+            self._bytes -= len(dropped)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self._bytes = 0
+
+    # Introspection for tests / diagnostics — never logged in the hot path.
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._store),
+                "bytes": self._bytes,
+                "max_entries": self._max_entries,
+                "max_bytes": self._max_bytes,
+                "hits": self.hits,
+                "misses": self.misses,
+            }
+
+
+_detection_cache = _BoundedNormCache(_NORM_CACHE_MAX_ENTRIES, _NORM_CACHE_MAX_BYTES)
+_fold_cache = _BoundedNormCache(_NORM_CACHE_MAX_ENTRIES, _NORM_CACHE_MAX_BYTES)
+_pii_cache = _BoundedNormCache(_NORM_CACHE_MAX_ENTRIES, _NORM_CACHE_MAX_BYTES)
 
 __all__ = [
     "fold_for_matching",
@@ -290,10 +410,15 @@ def normalize_for_detection(text: str) -> str:
 
     Idempotent: normalizing an already-normalized string returns it
     unchanged, which matters because callers may normalize a pattern and
-    then normalize the text it is matched against.
+    then normalize the text it is matched against. Memoized through
+    :data:`_detection_cache` (hash-keyed, doubly bounded, thread-safe).
     """
     if not text:
         return text
+    return _detection_cache.get_or_compute(text, _normalize_for_detection_impl)
+
+
+def _normalize_for_detection_impl(text: str) -> str:
     out = strip_invisible(text)
     out = unicodedata.normalize("NFKC", out)
     if _HOMOGLYPH_RE.search(out):
@@ -334,6 +459,27 @@ def fold_for_matching(text: str) -> str:
     ASCII spelling (``ß``, ``ł``, ``ø``) are mapped by an explicit table
     first, because dropping them entirely would change the word.
     """
+    # The runtime flag is read here (never inside the cached core) and
+    # mixed into the cache key via ``salt``, so flipping it produces a
+    # fresh cache entry rather than a stale fold.
+    arabic_enabled = _arabic_fold_enabled()
+    salt = b"\x01" if arabic_enabled else b"\x00"
+    return _fold_cache.get_or_compute(
+        text,
+        lambda t: _fold_for_matching_impl(t, arabic_enabled),
+        salt=salt,
+    )
+
+
+def _fold_for_matching_impl(text: str, arabic_enabled: bool) -> str:
+    """Pure core of :func:`fold_for_matching`.
+
+    Output is a function of ``(text, arabic_enabled)`` only — everything
+    else it touches is an import-time constant — so caching it cannot
+    change a verdict. The expensive part memoized here is the
+    per-character ``_fold_char`` NFKD pass, which the input hot path
+    otherwise re-runs over the identical prompt once per detector.
+    """
     out = normalize_for_detection(text)
     if not out:
         return out
@@ -341,7 +487,7 @@ def fold_for_matching(text: str) -> str:
     # Arabic normalisation, behind the same switch as the Arabic patterns
     # themselves — with it off, vocalised or bidi-split text folds exactly
     # as it did before this round.
-    if not out.isascii() and _arabic_fold_enabled():
+    if not out.isascii() and arabic_enabled:
         out = out.translate(_BIDI_TABLE).translate(_ARABIC_STRIP).translate(_ALEF_FOLD)
         # Collapse the doubled spaces the bidi replacement can leave
         # behind. Safe because this fold feeds pattern *matching*, not
@@ -486,10 +632,15 @@ def normalize_for_pii(text: str) -> str:
     and change which checksum runs. The invisible-character and NFKC
     passes are unambiguously safe there — they restore the *intended*
     characters rather than substituting different ones — so those are
-    kept.
+    kept. Memoized through :data:`_pii_cache` (hash-keyed, doubly
+    bounded, thread-safe).
     """
     if not text:
         return text
+    return _pii_cache.get_or_compute(text, _normalize_for_pii_impl)
+
+
+def _normalize_for_pii_impl(text: str) -> str:
     out = strip_invisible(text)
     out = unicodedata.normalize("NFKC", out)
     return out

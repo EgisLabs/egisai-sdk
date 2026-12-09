@@ -302,14 +302,24 @@ class SemanticBlocker:
         # every waiter, each of which applies its own outage posture.
         from egisai.policy import _singleflight
 
+        # Per-policy fail-closed override: a critical-intent rule can set
+        # ``fail_closed: true`` to refuse on a judge outage even when the
+        # global ``semantic_on_outage`` posture is "allow".
+        fail_closed = bool(config.get("fail_closed"))
+
         if not _singleflight.enabled():
-            return self._check_uncached(body, key, prompt_text)
+            return self._check_uncached(body, key, prompt_text, fail_closed)
         return _singleflight.run(
-            key, lambda: self._check_uncached(body, key, prompt_text)
+            key,
+            lambda: self._check_uncached(body, key, prompt_text, fail_closed),
         )
 
     def _check_uncached(
-        self, body: dict[str, Any], key: str, prompt_text: str
+        self,
+        body: dict[str, Any],
+        key: str,
+        prompt_text: str,
+        fail_closed: bool = False,
     ) -> SemanticMatch | None:
         """One real judge round-trip plus verdict-cache write.
 
@@ -332,7 +342,7 @@ class SemanticBlocker:
             from egisai.policy import _processing
 
             _processing.record_from_payload(None)
-            return self._on_outage_response(exc)
+            return self._on_outage_response(exc, fail_closed=fail_closed)
 
         match = self._interpret(data, body)
         match = self._defence_overrides(prompt_text, match)
@@ -360,6 +370,8 @@ class SemanticBlocker:
             _processing.record_from_payload(None, cache_hit=True)
             return hit
 
+        fail_closed = bool(config.get("fail_closed"))
+
         # Mirror of the sync path: concurrent identical questions share
         # one round-trip. ``arun`` keeps the async HTTP client (no thread
         # hand-off) and scopes its registry per event loop, so a future
@@ -375,7 +387,7 @@ class SemanticBlocker:
                 from egisai.policy import _processing
 
                 _processing.record_from_payload(None)
-                return self._on_outage_response(exc)
+                return self._on_outage_response(exc, fail_closed=fail_closed)
 
             match = self._interpret(data, body)
             self._cache_put(key, match)
@@ -702,8 +714,15 @@ class SemanticBlocker:
             similarity=float(data.get("confidence") or 1.0),
         )
 
-    def _on_outage_response(self, exc: BaseException) -> SemanticMatch | None:
-        """Decide what to return when the judge call raised."""
+    def _on_outage_response(
+        self, exc: BaseException, fail_closed: bool = False
+    ) -> SemanticMatch | None:
+        """Decide what to return when the judge call raised.
+
+        ``fail_closed`` is the per-policy override: a critical-intent rule
+        can force a refusal on outage even when the global
+        ``semantic_on_outage`` posture is "allow".
+        """
         detail = exc.__class__.__name__
         if isinstance(exc, httpx.HTTPStatusError):
             # A 4xx is NOT an outage — it's this client sending a
@@ -723,11 +742,13 @@ class SemanticBlocker:
                     "SDK/backend version skew and policy config.",
                     detail,
                 )
-        if self._on_outage == "block":
+        if self._on_outage == "block" or fail_closed:
             LOGGER.warning(
                 "semantic_guard: judge call failed (%s) — failing CLOSED "
-                "(semantic_on_outage='block'); call will be refused",
+                "(%s); call will be refused",
                 detail,
+                "policy fail_closed" if fail_closed and self._on_outage != "block"
+                else "semantic_on_outage='block'",
             )
             return _OUTAGE_MATCH
         LOGGER.warning(

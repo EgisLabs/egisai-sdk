@@ -43,6 +43,17 @@ InProcessOnOutage = Literal["allow", "block"]
 # client under in-process governance. "fail" — let the transport
 # error propagate so the Gateway stays a hard enforcement boundary.
 GatewayOnOutage = Literal["local", "fail"]
+# Where the policy ENGINE runs (distinct from gateway mode, which
+# reroutes the provider call itself).
+# "remote" (default from 0.94.0) — the SDK ships each captured call's
+#     context to the Egis control plane (``POST /v1/sdk/decision``),
+#     which runs the full engine server-side and returns a verdict.
+#     Policy logic is always the latest version; the NER model is NOT
+#     downloaded locally. The SDK still makes the provider call itself.
+# "local" — the pre-0.94 behavior: the full engine runs in-process
+#     against the synced rule cache, with PII detection fully local.
+#     The offline / air-gapped-without-server posture.
+GovernanceMode = Literal["remote", "local"]
 # Stack-frame inspection mode for ``_auto_agent`` Tier 3.
 # "strict"  — only honor the explicit ``__egisai_agent__`` marker.
 # "loose"   — also honor ``agent_name`` / ``egisai_agent`` / string ``agent`` locals.
@@ -55,7 +66,7 @@ class EgisaiConfig:
     api_key: str
     app: str
     env: str
-    base_url: str = "https://app.egisai.co"
+    base_url: str = "https://gateway.egisai.co"
     on_block: OnBlock = "raise"
     # Human-in-the-loop hold behavior. ``on_pending`` mirrors
     # ``on_block``: what to do when the in-line wait budget elapses
@@ -179,6 +190,30 @@ class EgisaiConfig:
     #
     # See ``egisai._gateway.should_fall_back``.
     gateway_on_outage: GatewayOnOutage = "local"
+    # Where the policy engine runs — see ``GovernanceMode``.
+    # ``init(governance="remote"|"local")`` / ``EGISAI_GOVERNANCE``.
+    # Default "remote" from 0.94.0. Automatically forced to "local" when
+    # the backend handshake doesn't advertise the ``remote_governance``
+    # capability (older control plane), so a staged rollout never breaks.
+    governance: GovernanceMode = "remote"
+    # In remote governance mode, run ``pii_scan`` locally (download the
+    # NER model, mask in-process) BEFORE the decision call, so raw PII
+    # never leaves the process even though every other policy is
+    # evaluated by the control plane. ``init(local_pii=True)`` /
+    # ``EGISAI_LOCAL_PII=1``. Default False — in the default remote
+    # posture raw text transits to the Egis control plane over TLS (an
+    # approved first-party processing path; see security-and-compliance),
+    # and PII is detected server-side. Customers who cannot accept that
+    # set this flag, or use on-prem, or ``governance="local"``.
+    local_pii: bool = False
+    # Strict client timeout (seconds) for the ``/v1/sdk/decision`` hop.
+    # A timeout is treated as an outage → the SDK falls back to the
+    # local-cache engine (``EGISAI_DECISION_TIMEOUT_SECS``).
+    decision_timeout_seconds: float = 5.0
+    # Set from the handshake ``features.remote_governance`` flag. When
+    # the backend doesn't advertise it, ``governance`` is forced to
+    # "local" at init() and this stays False.
+    remote_governance_supported: bool = False
 
 
 _CONFIG: EgisaiConfig | None = None
@@ -197,6 +232,21 @@ def get_config() -> EgisaiConfig:
 
 def get_config_optional() -> EgisaiConfig | None:
     return _CONFIG
+
+
+def governance_label(cfg: EgisaiConfig) -> str:
+    """One-token label for where this process evaluates policy.
+
+    ``"local"`` — full engine in-process. ``"remote"`` — decisions run
+    on the control plane. ``"remote+local_pii"`` — remote, but
+    ``pii_scan`` stays fully in-process (NER downloaded locally).
+    Reported to the platform so the Agents page can show it per agent.
+    """
+    if cfg.governance == "local":
+        return "local"
+    if cfg.local_pii:
+        return "remote+local_pii"
+    return "remote"
 
 
 def update_config(**fields: object) -> EgisaiConfig:
@@ -232,6 +282,10 @@ def update_config(**fields: object) -> EgisaiConfig:
         "stamp_identity": _CONFIG.stamp_identity,
         "gateway_mode": _CONFIG.gateway_mode,
         "gateway_on_outage": _CONFIG.gateway_on_outage,
+        "governance": _CONFIG.governance,
+        "local_pii": _CONFIG.local_pii,
+        "decision_timeout_seconds": _CONFIG.decision_timeout_seconds,
+        "remote_governance_supported": _CONFIG.remote_governance_supported,
     }
     base.update(fields)
     new = EgisaiConfig(**base)  # type: ignore[arg-type]

@@ -62,7 +62,7 @@ def test_client_talks_to_the_gateway_without_init() -> None:
         messages=[{"role": "user", "content": "Hello!"}],
     )
     assert resp.choices[0].message.content == "hi"
-    assert seen["url"] == "https://app.egisai.co/v1/chat/completions"
+    assert seen["url"] == "https://gateway.egisai.co/v1/chat/completions"
     assert seen["egis_key"] == "egis_live_key"
     assert seen["auth"] == "Bearer sk-ant-test"
 
@@ -186,5 +186,5 @@ async def test_async_client_parity() -> None:
         messages=[{"role": "user", "content": "Hello!"}],
     )
     assert resp.choices[0].message.content == "hi"
-    assert seen["url"] == "https://app.egisai.co/v1/chat/completions"
+    assert seen["url"] == "https://gateway.egisai.co/v1/chat/completions"
     assert seen["egis_key"] == "egis_live_key"

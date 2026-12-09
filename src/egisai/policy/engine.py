@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -24,6 +25,7 @@ from egisai.policy import pii as pii_scanner
 from egisai.policy._regex_safe import (
     RegexGuardTimeout,
     UnsafePatternError,
+    safe_compile,
     safe_search,
     safe_search_or_raise,
 )
@@ -195,6 +197,15 @@ class OutputPolicyContext:
     #: Empty when the caller has no end-user. Appended with a default so
     #: every existing construction keeps compiling.
     end_user_hash: str = ""
+    #: Whether the identity on this context was bound by a trusted signer
+    #: (the backend decision path binds it to the authenticated key/org)
+    #: rather than self-asserted by the client via ``set_context``. Only
+    #: consulted by ``deny_resource_access`` when the operator opts into
+    #: ``require_signed_identity``. Default ``False`` — the in-process SDK
+    #: has no signer, so a client-asserted role is ``unverified`` and the
+    #: audit/UI should label it so. Appended with a default so every
+    #: existing construction keeps compiling.
+    identity_verified: bool = False
     # Same contract as ``PolicyContext.hook`` — which output-side
     # call site ran this evaluation. Default empty so every existing
     # construction keeps compiling.
@@ -323,6 +334,12 @@ class PolicyDecision:
     policy_timings: tuple[PolicyTiming, ...] = ()
     semantic_in_scope: int = 0
     processing_ms: float | None = None
+    # Remote-governance only (0.94.0): when the control plane evaluated
+    # this call server-side and already produced the masked text, it
+    # rides here so the patch can substitute it wholesale instead of
+    # re-running a local sanitizer the remote-mode process may not have
+    # (no NER downloaded). ``None`` for every in-process decision.
+    sanitized_text: str | None = None
 
     @property
     def sanitize_kinds(self) -> list[str]:
@@ -627,6 +644,25 @@ _DEFAULT_DANGEROUS_BASH_PATTERNS: tuple[str, ...] = (
     r"\b(scp|rsync)\s+.*@",
 )
 
+#: Decode-then-execute and shell-splitting obfuscations. Opt-in via
+#: ``block_obfuscation`` on ``deny_bash_command`` — off by default so no
+#: existing rule changes behavior (P1). These catch the common evasions a
+#: literal command regex misses: a base64/xxd/hex payload piped into a
+#: shell, ``eval`` of a command substitution, and ``$IFS`` word-splitting
+#: used to hide a binary name from a naive matcher.
+_OBFUSCATED_BASH_PATTERNS: tuple[str, ...] = (
+    # `… | base64 -d | sh`, `xxd -r`, `openssl enc -d` piped into a shell.
+    r"\b(base64|xxd|openssl)\b[^\n|]*\|\s*(bash|sh|zsh|python\d?)\b",
+    # `echo <payload> | sh` and friends.
+    r"\becho\b[^\n|]*\|\s*(bash|sh|zsh)\b",
+    # `eval "$(…)"` / `eval `…` ` — execute a computed string.
+    r"\beval\b\s*[\"']?\$\(",
+    # `$IFS` or `${IFS}` used to smuggle word separators.
+    r"\$\{?IFS\}?",
+    # `. <(curl …)` process-substitution source of remote content.
+    r"<\(\s*(curl|wget)\b",
+)
+
 #: SQL operations that mutate or destroy data at scale. Used by
 #: ``deny_db_query`` when ``dangerous_operations`` isn't set
 #: explicitly.
@@ -761,6 +797,21 @@ _DEFAULT_AMOUNT_FIELD_NAMES: tuple[str, ...] = (
     "total",
     "sum",
     "price",
+)
+
+#: Destination/payee-shaped field names, for ``deny_financial_action``'s
+#: opt-in approved-payee allowlist.
+_DEFAULT_PAYEE_FIELD_NAMES: tuple[str, ...] = (
+    "to_account",
+    "recipient",
+    "destination",
+    "iban",
+    "payee",
+    "to",
+    "beneficiary",
+    "account",
+    "account_number",
+    "dest",
 )
 
 
@@ -984,10 +1035,17 @@ def _collect_injection_escalation(
     ``injection_blocker`` is ``None`` (offline, or no platform
     configured) this is a no-op and the SDK runs on the local tier
     alone — the documented best-effort posture.
+
+    Opt-in fail-closed (P1: off by default). A rule for an untrusted
+    surface can set ``require_classifier: true`` to refuse when the
+    smart tier is unavailable — the classifier becomes the *enforced*
+    path rather than a best-effort bonus. With it set, a missing or
+    erroring platform classifier blocks the call (reason
+    ``injection_classifier_unavailable``) instead of silently dropping
+    back to the local pre-filter, whose recall on paraphrased/novel
+    attacks is lower. Default rules keep the fail-open posture.
     """
     out = _PhaseMatches()
-    if injection_blocker is None or not text:
-        return out
     inj_policies = [
         p
         for p in policies
@@ -996,19 +1054,48 @@ def _collect_injection_escalation(
     if not inj_policies:
         return out
 
+    def _unavailable_record(policy: PolicyRule) -> MatchedPolicyRecord:
+        config = policy.config or {}
+        return MatchedPolicyRecord(
+            name=policy.name,
+            type="injection_scan",
+            verdict="block",
+            reason_code="injection_classifier_unavailable",
+            message=str(config.get("message") or "").strip()
+            or (
+                "The prompt-injection classifier was unavailable and this "
+                "content was refused (require_classifier)."
+            ),
+        )
+
+    # No smart tier at all (offline / unconfigured). Fail-open rules are a
+    # no-op; require_classifier rules refuse.
+    if injection_blocker is None or not text:
+        for policy in inj_policies:
+            if (policy.config or {}).get("require_classifier") is True and text:
+                out.add(_unavailable_record(policy))
+        if out.records:
+            out.note_walk(parallel=False)
+        return out
+
     for policy in inj_policies:
         config = policy.config or {}
         action = str(config.get("action") or "flag").strip().lower()
         if action not in _INJECTION_ACTIONS:
             action = "flag"
+        require_classifier = config.get("require_classifier") is True
         started = time.monotonic()
+        errored = False
         try:
             match = injection_blocker.check(text, config)
         except Exception:  # noqa: BLE001 — fail open, never break the call
             LOGGER.debug("injection escalation raised", exc_info=True)
             match = None
+            errored = True
         out.add_timing(_timing_for(policy, hook, started))
         if match is None:
+            if errored and require_classifier:
+                out.add(_unavailable_record(policy))
             continue
         label = (match.cls or "prompt injection").replace("_", " ")
         detail = f"{label}, confidence {match.score:.2f}"
@@ -1429,6 +1516,7 @@ def _dispatch_one_input_policy(
                 "Prompt size exceeds the allowed limit of "
                 "{max_chars} characters."
             ),
+            text=context.prompt_text,
         )
 
     if policy.type == "pii_scan":
@@ -1783,7 +1871,27 @@ def _semantic_guard_match(
     fire deterministically and prevent the judge call entirely on
     the obviously-blocked tools.
     """
+    fail_closed = policy.config.get("fail_closed") is True
+
     if semantic_blocker is None:
+        # Opt-in fail-closed (P1: off by default). With no live judge — an
+        # air-gapped deployment, or the backend unreachable at init — a
+        # critical-intent rule refuses rather than silently allowing an
+        # intent it cannot verify. Default rules still no-op (no judge, no
+        # false matches).
+        if fail_closed:
+            return MatchedPolicyRecord(
+                name=policy.name,
+                type=policy.type,
+                verdict="block",
+                reason_code="semantic_judge_unavailable",
+                message=policy.config.get(
+                    "message",
+                    f"{side.capitalize()} could not be checked against the "
+                    "semantic judge (unavailable) and was refused "
+                    "(fail_closed).",
+                ),
+            )
         return None
 
     from egisai.policy import semantic_local
@@ -1806,11 +1914,31 @@ def _semantic_guard_match(
 
     # Phase A — text target. Kept verbatim from the pre-0.24 path
     # so existing rules (no ``targets`` field) cannot regress.
+    # Opt-in confidence floor (P1: off/0 by default). A real judge match
+    # below this similarity is treated as a near-miss and NOT blocked —
+    # the operator's lever to trade recall for fewer false blocks on a
+    # noisy intent list. The outage sentinel (``similarity == 0.0`` with
+    # the sentinel intent) is exempt: a fail-closed refusal must not be
+    # silenced by a confidence floor.
+    raw_floor = policy.config.get("min_confidence")
+    min_confidence = (
+        float(raw_floor)
+        if isinstance(raw_floor, int | float) and not isinstance(raw_floor, bool)
+        else 0.0
+    )
+
+    def _below_floor(m: Any) -> bool:
+        return (
+            min_confidence > 0.0
+            and getattr(m, "intent", "") != "<judge unavailable>"
+            and float(getattr(m, "similarity", 1.0)) < min_confidence
+        )
+
     text_taken: Any = _processing.UNSET
     if "text" in targets and text:
         match = semantic_blocker.check(text, _judge_config(policy))
         text_taken = _processing.take()
-        if match is not None:
+        if match is not None and not _below_floor(match):
             _record_nested_processing(text_taken, [])
             return MatchedPolicyRecord(
                 name=policy.name,
@@ -2897,14 +3025,93 @@ def _diagnose_shadow_disagreement(
 # to phrase the audit narrative correctly.
 
 
+#: A trailing release/date suffix on a model id — ``-2024-08-06``,
+#: ``-0613``, ``@001``, ``:latest``. Stripped so a version pin is treated
+#: as the same model family the operator allowlisted.
+_MODEL_VERSION_SUFFIX = re.compile(
+    r"[-@:](?:\d{2,4}(?:-\d{2}-\d{2})?|latest|preview|v\d+)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_model_id(model: str) -> str:
+    """Canonical model identity for allowlist comparison.
+
+    Drops a leading provider namespace (``openai/gpt-4o`` → ``gpt-4o``)
+    and a trailing version/date pin (``gpt-4o-2024-08-06`` → ``gpt-4o``).
+    This is why an allowlist entry ``gpt-4o`` admits the dated snapshot
+    the provider actually routes to, instead of refusing every call the
+    moment the vendor appends a date — a pure false-positive fix. It does
+    NOT widen across families (``claude-*`` never normalizes to
+    ``gpt-4o``) and is deliberately **case-preserving**: a casing-only
+    difference (``GPT-4O`` vs ``gpt-4o``) stays a mismatch, so this change
+    never relaxes an allowlist along an axis it didn't before.
+    """
+    m = (model or "").strip()
+    if "/" in m:
+        m = m.rsplit("/", 1)[-1]
+    # Strip one version/date suffix (applied once; families like
+    # ``gpt-4o`` keep their own trailing tokens).
+    m = _MODEL_VERSION_SUFFIX.sub("", m)
+    return m
+
+
+def _model_allowed(model: str, allowed: list[str]) -> bool:
+    """Is ``model`` admitted by the operator's allowlist?
+
+    Three ways to match, cheapest first, so existing exact entries keep
+    their exact meaning:
+
+    * exact string equality (unchanged from the original behavior),
+    * glob entry (``gpt-4o*``) via ``fnmatch`` (case-sensitive) for
+      operators who want a family wildcard explicitly,
+    * normalized equality — the version/namespace fold above.
+    """
+    if model in allowed:
+        return True
+    import fnmatch  # noqa: PLC0415 — stdlib, lazy to keep import block lean
+
+    norm_model = _normalize_model_id(model)
+    for entry in allowed:
+        if not isinstance(entry, str):
+            continue
+        if "*" in entry or "?" in entry:
+            if fnmatch.fnmatchcase(model, entry):
+                return True
+            continue
+        if _normalize_model_id(entry) == norm_model:
+            return True
+    return False
+
+
 def _allow_model_match(
     policy: PolicyRule,
     model: str,
     tenant: str,
 ) -> MatchedPolicyRecord | None:
-    """Block when the call's model isn't on the operator's allow-list."""
+    """Block when the call's model isn't on the operator's allow-list.
+
+    A malformed ``models`` config (anything that isn't a list) fails
+    CLOSED — it used to silently no-op (allow everything), which turned a
+    mis-typed allowlist into no allowlist at all with a green dashboard.
+    """
     allowed_models = policy.config.get("models", [])
-    if isinstance(allowed_models, list) and model not in allowed_models:
+    if not isinstance(allowed_models, list):
+        # Fail-closed misconfig: a non-list allowlist is unusable, and
+        # the safe reading of "I meant to restrict models" is to refuse,
+        # not to wave everything through.
+        return MatchedPolicyRecord(
+            name=policy.name,
+            type=policy.type,
+            verdict="block",
+            reason_code="model_not_allowed",
+            message=policy.config.get(
+                "message",
+                "allow_model policy is misconfigured (models must be a "
+                "list); refusing the call.",
+            ),
+        )
+    if not _model_allowed(model, allowed_models):
         return MatchedPolicyRecord(
             name=policy.name,
             type=policy.type,
@@ -2916,6 +3123,162 @@ def _allow_model_match(
             ),
         )
     return None
+
+
+# ── C2: Unicode canonicalization for deny matching ──────────────────
+#
+# Operator deny patterns (``deny_regex`` and the deny-arg axes) match
+# text that an adversary controls. Matching the raw bytes lets a
+# forbidden term slip past with trivial obfuscation: fullwidth letters
+# (``ｓｅｃｒｅｔ``), or a zero-width space wedged mid-word (``sec\u200Bret``)
+# render identically to a human and to the model but not to a naive
+# regex. OWASP's canonicalization guidance is to fold input to one
+# canonical form *before* applying a security decision. We NFKC-fold
+# (collapses fullwidth / compatibility variants) and strip the common
+# zero-width / invisible joiners, reusing the same philosophy as the PII
+# normalizer. Ordinary accented text is unaffected (NFKC keeps ``café``
+# as ``café``), so this does not over-match benign input.
+_ZERO_WIDTH_STRIP = {
+    0x200B: None,  # ZERO WIDTH SPACE
+    0x200C: None,  # ZERO WIDTH NON-JOINER
+    0x200D: None,  # ZERO WIDTH JOINER
+    0x2060: None,  # WORD JOINER
+    0xFEFF: None,  # ZERO WIDTH NO-BREAK SPACE / BOM
+    0x00AD: None,  # SOFT HYPHEN
+}
+
+
+def _canonicalize_for_match(text: str) -> str:
+    """NFKC-fold + strip zero-width chars so obfuscated terms still match.
+
+    Returns the input unchanged when it is empty or already ASCII with no
+    invisible characters (the hot-path common case). Never raises — on
+    any normalization error the raw text is returned so a canonicalization
+    bug can never swallow a match the raw pattern would have made.
+    """
+    if not text:
+        return text
+    try:
+        folded = unicodedata.normalize("NFKC", text)
+    except Exception:  # noqa: BLE001 — fold rather than drop the text
+        return text
+    # Only pay the translate pass when an invisible char is actually
+    # present; ``str.translate`` over a clean ASCII string is wasted work.
+    if any(ord(c) in _ZERO_WIDTH_STRIP for c in folded):
+        folded = folded.translate(_ZERO_WIDTH_STRIP)
+    return folded
+
+
+# ── Built-in secret-shape detector (opt-in: ``detect_secrets``) ─────
+#
+# A ``deny_output_regex`` / ``deny_regex`` rule with ``detect_secrets:
+# true`` (OFF by default — P1) runs this curated set of provider token
+# shapes alongside the operator's own patterns. It catches a credential
+# leaked in a completion that the operator didn't think to write a regex
+# for, and — crucially — it decodes base64 runs first, so a token that a
+# model wrapped in base64 to "be safe" is still caught. The shapes are
+# anchored on their provider-specific prefixes so a UUID, a git SHA or an
+# ordinary hex blob is NOT a secret (the false-positive the plan pins).
+_SECRET_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("openai_key", r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+    ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
+    ("github_pat", r"\bgh[posru]_[A-Za-z0-9]{36,}\b"),
+    ("github_fine_pat", r"\bgithub_pat_[A-Za-z0-9_]{60,}\b"),
+    ("aws_access_key", r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    ("google_api_key", r"\bAIza[A-Za-z0-9_-]{35}\b"),
+    ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    ("stripe_secret", r"\b[rs]k_live_[A-Za-z0-9]{20,}\b"),
+    ("gcp_sa_key", r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+)
+
+#: Compiled lazily through the ReDoS guard, once.
+_SECRET_COMPILED: list[tuple[str, re.Pattern[str]]] | None = None
+
+#: A base64-looking run worth attempting to decode (length keeps the
+#: decode cost bounded and avoids decoding short words).
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/]{24,}={0,2}")
+
+
+def _secret_compiled() -> list[tuple[str, re.Pattern[str]]]:
+    global _SECRET_COMPILED
+    if _SECRET_COMPILED is None:
+        out: list[tuple[str, re.Pattern[str]]] = []
+        for name, pat in _SECRET_PATTERNS:
+            try:
+                compiled = safe_compile(pat, re.IGNORECASE)
+            except Exception:  # noqa: BLE001 — skip a pattern the guard rejects
+                continue
+            if compiled is not None:
+                out.append((name, compiled))
+        _SECRET_COMPILED = out
+    return _SECRET_COMPILED
+
+
+def _secret_shape_hit(text: str) -> str | None:
+    """Name of the first built-in secret shape found in ``text``, else None.
+
+    Scans the raw text, then — to catch a re-encoded credential — decodes
+    the first few base64 runs and scans those too. Bounded: at most a
+    handful of decodes, each size-capped, so a giant output can't turn
+    this into a decode storm.
+    """
+    if not text:
+        return None
+    for name, rx in _secret_compiled():
+        if rx.search(text):
+            return name
+    # Re-encoded: decode a bounded number of base64 runs and re-scan.
+    decoded_budget = 8
+    for m in _BASE64_RUN.finditer(text):
+        if decoded_budget <= 0:
+            break
+        run = m.group(0)
+        if len(run) > 4096:
+            continue
+        decoded_budget -= 1
+        try:
+            import base64  # noqa: PLC0415 — stdlib, lazy
+
+            raw = base64.b64decode(run, validate=True)
+        except Exception:  # noqa: BLE001 — not valid base64; skip
+            continue
+        try:
+            decoded = raw.decode("utf-8", "ignore")
+        except Exception:  # noqa: BLE001
+            continue
+        for name, rx in _secret_compiled():
+            if rx.search(decoded):
+                return f"{name}_b64"
+    return None
+
+
+def _deny_search(
+    pattern: str | re.Pattern[str],
+    text: str,
+    flags: int = re.IGNORECASE,
+) -> re.Match[str] | None:
+    """Fail-closed + canonicalized search for an operator DENY pattern.
+
+    C1: routes through ``safe_search_or_raise`` so a pattern the ReDoS
+    guard rejects or times out fails CLOSED — the evaluator's caller
+    (``_timed_input_policy`` / ``_timed_output_policy``) catches the
+    ``UnsafePatternError`` / ``RegexGuardTimeout`` and emits an
+    unevaluable-policy block, instead of ``safe_search`` silently
+    returning "no match" and letting the forbidden call through with a
+    green dashboard.
+
+    C2: canonicalizes the haystack first (NFKC + zero-width strip) so a
+    forbidden term can't slip past with fullwidth letters or an invisible
+    joiner wedged mid-word.
+
+    Use this for every match of adversary-controlled text (tool name,
+    arguments, MCP target, resource value) against an operator-supplied
+    deny pattern. Do NOT use it for built-in structural detectors (e.g.
+    the SQL-verb regex) — those are not operator-misconfigurable and must
+    stay on the fail-open ``safe_search``.
+    """
+    return safe_search_or_raise(pattern, _canonicalize_for_match(text), flags)
 
 
 def _deny_pattern_match(
@@ -2936,61 +3299,86 @@ def _deny_pattern_match(
     impossible to miss; ``evaluate_policies`` catches it and fails
     closed (see ``_UNEVALUABLE_POLICY``).
     """
-    pattern = policy.config.get("pattern")
-    if not isinstance(pattern, str):
+    # A rule carries a single ``pattern`` (original) and/or an additive
+    # ``patterns`` list — matching ANY one blocks. The list is purely
+    # additive: a rule with only ``pattern`` behaves exactly as before.
+    patterns: list[str] = []
+    single = policy.config.get("pattern")
+    if isinstance(single, str):
+        patterns.append(single)
+    patterns.extend(_config_str_list(policy.config, "patterns"))
+    detect_secrets = policy.config.get("detect_secrets") is True
+    if not patterns and not detect_secrets:
         return None
     flags = 0 if policy.config.get("case_sensitive") else re.IGNORECASE
-    # Identical (rule, text) pairs reuse the previous answer. The scope
-    # carries the pattern and flags, so an edited rule is a different
-    # key — a stale pattern can never serve a verdict.
-    scope = f"deny:{policy.id or policy.name}:{int(flags)}:{pattern}"
-    memo = _block_memo.bool_result(scope, text)
-    if memo is not None:
-        matched = memo
-    else:
-        # The snapshot compiled this at rule-sync time; using it skips the
-        # per-call compile while keeping the same safety guards (a pattern
-        # that failed the guards is absent from the map, and the fallback
-        # path re-checks it so a rejection is still a no-match).
-        #
-        # Keyed on the pattern source + flags, never on the rule object:
-        # the answer depends only on those two things, and an identity key
-        # could be recycled onto a different rule.
-        snapshot = _snapshot.current()
-        compiled = (
-            snapshot.regex_by_pattern.get(_snapshot.regex_key(pattern, flags))
-            if snapshot is not None
-            else None
-        )
-        # FAIL CLOSED, and deliberately NOT memoized on the raising path.
-        #
-        # ``safe_search`` reports "rejected or timed out" and "no match"
-        # as the same ``None``, which is right for a hint-level detector
-        # and wrong for a rule whose entire job is to refuse traffic: the
-        # rule would silently stop enforcing while the dashboard stayed
-        # green. ``safe_search_or_raise`` surfaces those two cases so the
-        # caller refuses the call instead.
-        #
-        # The raise happens BEFORE ``put_bool_result``, so a pattern that
-        # could not be evaluated is never cached as "no match". Caching
-        # that False would have quietly converted the fail-closed guard
-        # back into a fail-open one for every subsequent call with the
-        # same text — the exact bug this branch set out to fix.
-        matched = bool(
-            safe_search_or_raise(
-                compiled if compiled is not None else pattern, text, flags
+    # C2: canonicalize before matching so a forbidden term can't slip
+    # past with fullwidth letters or a zero-width space wedged mid-word.
+    text = _canonicalize_for_match(text)
+
+    # Opt-in built-in secret-shape detector (P1: off unless enabled).
+    if detect_secrets:
+        secret = _secret_shape_hit(text)
+        if secret is not None:
+            return MatchedPolicyRecord(
+                name=policy.name,
+                type=policy.type,
+                verdict="block",
+                reason_code=reason_code,
+                message=policy.config.get(
+                    "message",
+                    f"A credential-shaped value ({secret}) was detected "
+                    "and the content was blocked.",
+                ),
             )
-        )
-        _block_memo.put_bool_result(scope, text, matched)
-    if not matched:
-        return None
-    return MatchedPolicyRecord(
-        name=policy.name,
-        type=policy.type,
-        verdict="block",
-        reason_code=reason_code,
-        message=policy.config.get("message", default_message),
-    )
+
+    for pattern in patterns:
+        # Identical (rule, text) pairs reuse the previous answer. The
+        # scope carries the pattern and flags, so an edited rule is a
+        # different key — a stale pattern can never serve a verdict.
+        scope = f"deny:{policy.id or policy.name}:{int(flags)}:{pattern}"
+        memo = _block_memo.bool_result(scope, text)
+        if memo is not None:
+            matched = memo
+        else:
+            # The snapshot compiled this at rule-sync time; using it skips
+            # the per-call compile while keeping the same safety guards (a
+            # pattern that failed the guards is absent from the map, and
+            # the fallback path re-checks it so a rejection is a no-match).
+            #
+            # Keyed on the pattern source + flags, never on the rule
+            # object: the answer depends only on those two things, and an
+            # identity key could be recycled onto a different rule.
+            snapshot = _snapshot.current()
+            compiled = (
+                snapshot.regex_by_pattern.get(_snapshot.regex_key(pattern, flags))
+                if snapshot is not None
+                else None
+            )
+            # FAIL CLOSED, and deliberately NOT memoized on the raising
+            # path. ``safe_search`` reports "rejected or timed out" and
+            # "no match" as the same ``None``, which is right for a
+            # hint-level detector and wrong for a rule whose entire job is
+            # to refuse traffic: the rule would silently stop enforcing
+            # while the dashboard stayed green. ``safe_search_or_raise``
+            # surfaces those two cases so the caller refuses the call.
+            #
+            # The raise happens BEFORE ``put_bool_result``, so a pattern
+            # that could not be evaluated is never cached as "no match".
+            matched = bool(
+                safe_search_or_raise(
+                    compiled if compiled is not None else pattern, text, flags
+                )
+            )
+            _block_memo.put_bool_result(scope, text, matched)
+        if matched:
+            return MatchedPolicyRecord(
+                name=policy.name,
+                type=policy.type,
+                verdict="block",
+                reason_code=reason_code,
+                message=policy.config.get("message", default_message),
+            )
+    return None
 
 
 #: What ``injection_scan`` does when the score clears the threshold.
@@ -3100,27 +3488,88 @@ def _injection_scan_match(
     )
 
 
+def _estimate_tokens(text: str) -> int:
+    """Approximate token count for a text.
+
+    Uses ``tiktoken`` when it happens to be installed (the backend ships
+    it), otherwise a conservative ``ceil(chars / 4)`` heuristic — English
+    averages ~4 chars/token, and rounding up means the cap never
+    *under*-counts a large payload. Best-effort by design: this feeds an
+    optional guard-rail cap, not billing.
+    """
+    if not text:
+        return 0
+    try:
+        import tiktoken  # type: ignore[import-not-found]  # noqa: PLC0415 — optional, backend-only
+
+        enc = tiktoken.get_encoding("cl100k_base")
+        return len(enc.encode(text))
+    except Exception:  # noqa: BLE001 — fall back to the heuristic
+        return -(-len(text) // 4)  # ceil division
+
+
 def _max_chars_match(
     policy: PolicyRule,
     *,
     chars: int,
     reason_code: str,
     default_message_template: str,
+    text: str = "",
 ) -> MatchedPolicyRecord | None:
-    """Block when the relevant text exceeds the configured cap."""
+    """Block when the relevant text exceeds the configured size cap.
+
+    ``max_chars`` is the original character cap (unchanged). Two opt-in
+    additive bounds (both off unless set — P1):
+
+    * ``max_total_chars`` — an alias cap for operators who think in
+      "whole payload" terms; applied to the same measured text.
+    * ``max_tokens`` — a token-based bound, the unit providers actually
+      meter and context-window against. Estimated via ``tiktoken`` when
+      present, else a conservative chars/4 heuristic.
+    """
     max_chars = policy.config.get("max_chars")
-    if not isinstance(max_chars, int) or chars <= max_chars:
-        return None
-    return MatchedPolicyRecord(
-        name=policy.name,
-        type=policy.type,
-        verdict="block",
-        reason_code=reason_code,
-        message=policy.config.get(
-            "message",
-            default_message_template.format(max_chars=max_chars),
-        ),
-    )
+    if isinstance(max_chars, int) and chars > max_chars:
+        return MatchedPolicyRecord(
+            name=policy.name,
+            type=policy.type,
+            verdict="block",
+            reason_code=reason_code,
+            message=policy.config.get(
+                "message",
+                default_message_template.format(max_chars=max_chars),
+            ),
+        )
+
+    max_total_chars = policy.config.get("max_total_chars")
+    if isinstance(max_total_chars, int) and not isinstance(max_total_chars, bool) and chars > max_total_chars:
+        return MatchedPolicyRecord(
+            name=policy.name,
+            type=policy.type,
+            verdict="block",
+            reason_code=reason_code,
+            message=policy.config.get(
+                "message",
+                f"Payload size ({chars} chars) exceeds the allowed limit "
+                f"of {max_total_chars} characters.",
+            ),
+        )
+
+    max_tokens = policy.config.get("max_tokens")
+    if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
+        est = _estimate_tokens(text) if text else -(-chars // 4)
+        if est > max_tokens:
+            return MatchedPolicyRecord(
+                name=policy.name,
+                type=policy.type,
+                verdict="block",
+                reason_code=reason_code,
+                message=policy.config.get(
+                    "message",
+                    f"Payload token estimate ({est}) exceeds the allowed "
+                    f"limit of {max_tokens} tokens.",
+                ),
+            )
+    return None
 
 
 def _file_scan_match(
@@ -3352,7 +3801,15 @@ def _pii_scan_match(
         _pii_custom.label_for(t) if _pii_custom.is_custom(t) else t
         for t in detected_types
     ]
-    if action == "sanitize" and allow_sanitize:
+    # ``response_redact`` (opt-in, P1: off by default) lets a pii_scan
+    # rule emit a ``sanitize`` verdict on the RESPONSE side too, not just
+    # block. The call site redacts where it has a mutation point (tool /
+    # MCP outputs, and the model completion on patches that supply a
+    # response redactor); where none exists it falls back to the block
+    # below, so a leak is never forwarded. Default rules (no flag) keep
+    # the historical "always block on output" behavior.
+    response_redact = policy.config.get("response_redact") is True
+    if action == "sanitize" and (allow_sanitize or response_redact):
         return MatchedPolicyRecord(
             name=policy.name,
             type=policy.type,
@@ -3638,6 +4095,7 @@ def _dispatch_one_output_policy(
                 "Response size exceeds the allowed limit of "
                 "{max_chars} characters."
             ),
+            text=context.text,
         )
 
     if policy.type == "pii_scan":
@@ -3840,6 +4298,28 @@ def _tool_call_payload(tc: dict[str, Any]) -> str:
     return ""
 
 
+def _tool_on_allowlist(tool_name: str, allowed: list[str]) -> bool:
+    """Case-insensitive exact-or-glob membership for a tool-name allowlist.
+
+    An entry with ``*``/``?`` is matched by ``fnmatch`` so an operator can
+    write ``read_*``; everything else is a case-insensitive exact match.
+    An unknown / empty name never matches — the allowlist fails closed.
+    """
+    if not tool_name:
+        return False
+    import fnmatch  # noqa: PLC0415 — stdlib, lazy
+
+    name_lc = tool_name.lower()
+    for entry in allowed:
+        ent = entry.lower()
+        if "*" in ent or "?" in ent:
+            if fnmatch.fnmatch(name_lc, ent):
+                return True
+        elif name_lc == ent:
+            return True
+    return False
+
+
 def _deny_tool_call_match(
     policy: PolicyRule,
     context: OutputPolicyContext,
@@ -3862,6 +4342,11 @@ def _deny_tool_call_match(
     """
     name_patterns = _config_str_list(policy.config, "patterns")
     arg_patterns = _config_str_list(policy.config, "argument_patterns")
+    # Opt-in deny-by-default allowlist (P1: off unless the operator sets
+    # it, so an existing denylist rule is untouched). When present, any
+    # tool whose name is NOT on the allowlist is blocked — least-privilege
+    # tools. Matched exact or by glob (``read_*``).
+    allowed_tools = _config_str_list(policy.config, "allowed_tools")
     raw_max_args = policy.config.get("argument_max_chars")
     arg_max_chars: int | None = (
         int(raw_max_args)
@@ -3875,9 +4360,27 @@ def _deny_tool_call_match(
         tc.get("name", "") for tc in context.tool_calls
         if isinstance(tc.get("name"), str)
     )
+
+    # Axis 0 (opt-in): allowlist. A tool not on the list is refused.
+    if allowed_tools:
+        for tool_name in candidate_names:
+            if not tool_name:
+                continue
+            if not _tool_on_allowlist(tool_name, allowed_tools):
+                return MatchedPolicyRecord(
+                    name=policy.name,
+                    type=policy.type,
+                    verdict="block",
+                    reason_code="tool_call_blocked",
+                    message=policy.config.get(
+                        "message",
+                        f"Tool '{tool_name}' is not on the allowlist.",
+                    ),
+                )
+
     for tool_name in candidate_names:
         for pattern in name_patterns:
-            if safe_search(pattern, tool_name, re.IGNORECASE):
+            if _deny_search(pattern, tool_name):
                 return MatchedPolicyRecord(
                     name=policy.name,
                     type=policy.type,
@@ -3917,7 +4420,7 @@ def _deny_tool_call_match(
                     ),
                 )
             for pattern in arg_patterns:
-                if safe_search(pattern, arguments, re.IGNORECASE):
+                if _deny_search(pattern, arguments):
                     return MatchedPolicyRecord(
                         name=policy.name,
                         type=policy.type,
@@ -3930,6 +4433,78 @@ def _deny_tool_call_match(
                         ),
                     )
     return None
+
+
+#: Command prefixes that wrap another binary (``sudo rm``, ``env X=1 ls``,
+#: ``nohup foo``). When extracting the *invoked* binary for the allowlist
+#: we skip past these to the real command.
+_BASH_WRAPPER_BINARIES = frozenset(
+    {"sudo", "env", "nohup", "nice", "ionice", "time", "timeout", "xargs",
+     "command", "builtin", "exec", "setsid", "stdbuf"}
+)
+
+
+def _extract_bash_command(arguments: str) -> str:
+    """Pull the command string out of a tool-call arguments blob.
+
+    Tries JSON first (``{"command": "rm -rf /"}`` / ``cmd`` / ``script``);
+    falls back to the raw string so a plain-string argument still works.
+    """
+    if not arguments:
+        return ""
+    try:
+        parsed = json.loads(arguments)
+    except Exception:  # noqa: BLE001 — not JSON; treat as the command itself
+        return arguments
+    if isinstance(parsed, dict):
+        for key in ("command", "cmd", "script", "shell", "code"):
+            v = parsed.get(key)
+            if isinstance(v, str) and v:
+                return v
+        return arguments
+    return arguments if not isinstance(parsed, str) else parsed
+
+
+def _bash_binaries(command: str) -> list[str]:
+    """Best-effort list of binary basenames invoked by a shell command.
+
+    Splits the command on pipeline / sequence operators and takes the
+    first real token of each segment (skipping assignment prefixes and
+    wrapper binaries like ``sudo``/``env``). Basenames only, so
+    ``/usr/bin/curl`` and ``curl`` compare equal against an allowlist.
+    Best-effort by design — it is a least-privilege allowlist helper, not
+    a shell parser, and the ``command_patterns`` / default axes remain the
+    denylist backstop.
+    """
+    if not command:
+        return []
+    import shlex  # noqa: PLC0415 — stdlib, lazy
+
+    # Break into segments on the shell operators that start a new command.
+    segments = re.split(r"\|\||&&|[|;&\n]", command)
+    binaries: list[str] = []
+    for seg in segments:
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            tokens = shlex.split(seg, posix=True)
+        except ValueError:
+            tokens = seg.split()
+        idx = 0
+        # Skip VAR=value assignment prefixes and wrapper binaries.
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                idx += 1
+                continue
+            base = tok.rsplit("/", 1)[-1]
+            if base.lower() in _BASH_WRAPPER_BINARIES:
+                idx += 1
+                continue
+            binaries.append(base)
+            break
+    return binaries
 
 
 def _deny_bash_command_match(
@@ -3959,8 +4534,23 @@ def _deny_bash_command_match(
         command_patterns = list(command_patterns) + list(
             _DEFAULT_DANGEROUS_BASH_PATTERNS
         )
+    if policy.config.get("block_obfuscation"):
+        # Opt-in: catch the common "decode-then-run" obfuscations
+        # (``base64 -d | sh``, ``$IFS`` splitting, ``eval $(…)``) that a
+        # plain command regex misses. Off by default so no existing rule
+        # changes behavior (P1).
+        command_patterns = list(command_patterns) + list(
+            _OBFUSCATED_BASH_PATTERNS
+        )
 
-    if not command_patterns:
+    # Opt-in deny-by-default binary allowlist (P1: off unless set). When
+    # present, a shell call whose invoked binary isn't on the list is
+    # refused — least-privilege command execution.
+    allowed_binaries = {
+        b.lower() for b in _config_str_list(policy.config, "allowed_binaries")
+    }
+
+    if not command_patterns and not allowed_binaries:
         return None
 
     for tool_call in context.tool_calls:
@@ -3972,12 +4562,33 @@ def _deny_bash_command_match(
         arguments = _tool_call_payload(tool_call)
         if not isinstance(tool_name, str) or not arguments:
             continue
+        # ``tool_patterns`` is the SELECTOR (which tools count as a
+        # shell), not the deny axis — a broken selector staying fail-open
+        # just means this tool isn't treated as a shell, the conservative
+        # default. Canonicalize the name so a fullwidth "bash" still
+        # selects (C2).
+        canon_name = _canonicalize_for_match(tool_name)
         if not any(
-            safe_search(tp, tool_name, re.IGNORECASE) for tp in tool_patterns
+            safe_search(tp, canon_name, re.IGNORECASE) for tp in tool_patterns
         ):
             continue
+        # Axis 0 (opt-in): binary allowlist.
+        if allowed_binaries:
+            invoked = _bash_binaries(_extract_bash_command(arguments))
+            disallowed = [b for b in invoked if b.lower() not in allowed_binaries]
+            if disallowed:
+                return MatchedPolicyRecord(
+                    name=policy.name,
+                    type=policy.type,
+                    verdict="block",
+                    reason_code="bash_command_blocked",
+                    message=policy.config.get(
+                        "message",
+                        f"Binary '{disallowed[0]}' is not on the allowlist.",
+                    ),
+                )
         for pattern in command_patterns:
-            if safe_search(pattern, arguments, re.IGNORECASE):
+            if _deny_search(pattern, arguments):
                 return MatchedPolicyRecord(
                     name=policy.name,
                     type=policy.type,
@@ -3991,6 +4602,49 @@ def _deny_bash_command_match(
     return None
 
 
+def _mcp_host_of(target: str) -> str:
+    """Extract the bare host from an MCP target string.
+
+    Targets arrive in several shapes — ``server/resource``,
+    ``https://host:port/path``, ``host:port/db`` — so we strip any
+    scheme, take the authority (up to the first ``/``), and drop a
+    ``user@`` prefix and a ``:port`` suffix. Returns the host folded to
+    lowercase; an empty string when nothing host-shaped is present.
+    """
+    t = (target or "").strip().lower()
+    if "://" in t:
+        t = t.split("://", 1)[1]
+    # Authority is everything before the first path separator.
+    t = t.split("/", 1)[0]
+    if "@" in t:
+        t = t.rsplit("@", 1)[-1]
+    # Drop a :port suffix (but leave an IPv6 literal's inner colons alone
+    # by only trimming a trailing :digits run).
+    t = re.sub(r":\d+$", "", t)
+    return t
+
+
+def _mcp_host_allowed(target: str, allowed_servers: list[str]) -> bool:
+    """Host-aware allowlist test (exact or subdomain-suffix).
+
+    An entry matches when the target host equals it, or is a subdomain of
+    it (``prod.acme.io`` for entry ``acme.io``). Each allowlist entry is
+    itself reduced to a host first, so an operator may write
+    ``https://acme.io`` or ``acme.io`` interchangeably. Substring matches
+    that are NOT host boundaries (the old bypass) no longer pass.
+    """
+    host = _mcp_host_of(target)
+    if not host:
+        return False
+    for entry in allowed_servers:
+        ent = _mcp_host_of(entry) or (entry or "").strip().lower()
+        if not ent:
+            continue
+        if host == ent or host.endswith("." + ent):
+            return True
+    return False
+
+
 def _deny_mcp_call_match(
     policy: PolicyRule,
     context: OutputPolicyContext,
@@ -3999,10 +4653,10 @@ def _deny_mcp_call_match(
 
     * ``patterns`` — regex blocklist against MCP target strings.
       The original behavior, retained.
-    * ``allowed_servers`` — *allowlist* of substring-match server
-      identifiers. When non-empty, ANY MCP target that doesn't
-      match at least one entry is blocked. This is the "deny by
-      default" mode — the safer posture for production agents.
+    * ``allowed_servers`` — *allowlist* of server host identifiers.
+      When non-empty, ANY MCP target whose host doesn't match at
+      least one entry is blocked. This is the "deny by default"
+      mode — the safer posture for production agents.
     * ``denied_resources`` — additional regex blocklist scoped to
       MCP resource paths / URIs (a separate axis from server
       identity, useful when one server hosts multiple resources
@@ -4016,14 +4670,14 @@ def _deny_mcp_call_match(
         return None
 
     for target in context.mcp_targets:
-        # Allowlist pass: when configured, the target MUST match
-        # at least one entry. Substring (case-insensitive) is the
-        # operator-friendly default; an entry like ``"prod"``
-        # allows ``"prod.acme.io/db"`` but blocks
-        # ``"staging.acme.io/db"``.
+        # Allowlist pass: when configured, the target's HOST must match
+        # at least one entry by exact or subdomain-suffix comparison.
+        # The old substring test was a bypass: entry ``prod`` admitted
+        # ``prod-evil.attacker.io`` because "prod" is a substring. Host
+        # matching admits ``prod.acme.io`` for an entry ``acme.io``
+        # (legitimate subdomain) while refusing the look-alike domain.
         if allowed_servers:
-            target_lc = target.lower()
-            if not any(s.lower() in target_lc for s in allowed_servers):
+            if not _mcp_host_allowed(target, allowed_servers):
                 return MatchedPolicyRecord(
                     name=policy.name,
                     type=policy.type,
@@ -4037,7 +4691,7 @@ def _deny_mcp_call_match(
 
         # Denylist passes: explicit patterns override.
         for pattern in deny_patterns:
-            if safe_search(pattern, target, re.IGNORECASE):
+            if _deny_search(pattern, target):
                 return MatchedPolicyRecord(
                     name=policy.name,
                     type=policy.type,
@@ -4049,7 +4703,7 @@ def _deny_mcp_call_match(
                     ),
                 )
         for pattern in denied_resources:
-            if safe_search(pattern, target, re.IGNORECASE):
+            if _deny_search(pattern, target):
                 return MatchedPolicyRecord(
                     name=policy.name,
                     type=policy.type,
@@ -4190,6 +4844,140 @@ def _sql_candidates(arguments: str) -> list[str]:
     return out
 
 
+def _strip_sql_comments(sql: str) -> str:
+    """Remove SQL comments, respecting string literals.
+
+    Strips ``/* … */`` block comments (replaced by a single space so a
+    split keyword like ``DELETE/**/FROM`` collapses to valid ``DELETE
+    FROM`` rather than fusing), and ``--`` / ``#`` line comments. This is
+    a **bypass fix** (applies by default, P1): without it a blocked verb
+    hides behind ``/*x*/DELETE FROM t`` or a leading ``-- harmless\\n``.
+    Quote-aware — a ``--`` or ``/*`` inside a ``'…'`` / ``"…"`` / `` `…` ``
+    string literal is preserved, so a legitimate value is never corrupted.
+    """
+    if not sql or ("/*" not in sql and "--" not in sql and "#" not in sql):
+        return sql
+    out: list[str] = []
+    i, n, quote = 0, len(sql), ""
+    while i < n:
+        c = sql[i]
+        if quote:
+            out.append(c)
+            if c == quote:
+                if i + 1 < n and sql[i + 1] == quote:  # doubled-quote escape
+                    out.append(sql[i + 1])
+                    i += 2
+                    continue
+                quote = ""
+            i += 1
+            continue
+        if c in ("'", '"', "`"):
+            quote = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and sql[i + 1] == "*":
+            j = sql.find("*/", i + 2)
+            if j == -1:
+                break  # unterminated block comment — drop the rest
+            out.append(" ")
+            i = j + 2
+            continue
+        if c == "-" and i + 1 < n and sql[i + 1] == "-":
+            j = sql.find("\n", i + 2)
+            if j == -1:
+                break
+            i = j
+            continue
+        if c == "#":
+            j = sql.find("\n", i + 1)
+            if j == -1:
+                break
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+#: Top-level statement verbs. ``WITH`` is a prefix (CTE), not a verb, so
+#: :func:`_statement_core` skips past it to the statement it wraps.
+_SQL_MAIN_VERBS: frozenset[str] = frozenset(
+    {
+        "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "TRUNCATE",
+        "ALTER", "GRANT", "REVOKE", "CREATE", "REPLACE", "EXEC", "EXECUTE",
+        "CALL", "SET", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "USE", "PRAGMA",
+        "VACUUM", "ANALYZE", "COPY",
+    }
+)
+
+#: Verbs a ``read_only`` rule permits. After CTE-stripping, a
+#: ``WITH … SELECT`` resolves to ``SELECT``; a ``WITH … DELETE`` resolves
+#: to ``DELETE`` and is refused.
+_SQL_READ_VERBS: frozenset[str] = frozenset(
+    {"SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "PRAGMA"}
+)
+
+
+def _statement_core(statement: str) -> str:
+    """Return a statement from its first top-level (paren-depth-0) verb.
+
+    Skips a leading CTE (``WITH name AS ( … )[, …]``) so a destructive
+    verb wrapped in a CTE — ``WITH x AS (SELECT 1) DELETE FROM t`` — is
+    seen at the start by the anchored verb matcher and by ``sqlparse``.
+    A plain statement is returned unchanged (its verb is already first).
+    Quote- and paren-aware so a ``WITH``/verb inside a string or subquery
+    doesn't fool it.
+    """
+    s = statement.lstrip()
+    if not s:
+        return s
+    depth, quote, i, n = 0, "", 0, len(s)
+    seen_with = False
+    while i < n:
+        c = s[i]
+        if quote:
+            if c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c in ("'", '"', "`"):
+            quote = c
+            i += 1
+            continue
+        if c == "(":
+            depth += 1
+            i += 1
+            continue
+        if c == ")":
+            depth -= 1
+            i += 1
+            continue
+        if depth == 0 and (c.isalpha() or c == "_"):
+            m = re.match(r"[A-Za-z_]+", s[i:])
+            word = m.group(0) if m else ""
+            up = word.upper()
+            if not seen_with:
+                if up == "WITH":
+                    seen_with = True
+                    i += len(word)
+                    continue
+                # Non-CTE: the statement already opens with its verb.
+                return s
+            if up in _SQL_MAIN_VERBS:
+                return s[i:]
+            i += len(word)
+            continue
+        i += 1
+    return s
+
+
+def _leading_verb(statement: str) -> str:
+    """Upper-cased first word of a (CTE-stripped) statement, or ``""``."""
+    m = re.match(r"\s*([A-Za-z_]+)", _statement_core(statement))
+    return m.group(1).upper() if m else ""
+
+
 def _executable_sql_candidates(arguments: str) -> list[str]:
     """Candidates whose field name says the text is SQL to *execute*.
 
@@ -4221,7 +5009,10 @@ def _executable_sql_candidates(arguments: str) -> list[str]:
             continue
         if key and key.lower() in _NON_EXECUTING_SQL_FIELDS:
             continue
-        if value in seen:
+        # Bypass fix (default): strip SQL comments so a blocked verb can't
+        # hide behind ``/*x*/`` or a ``--`` line comment.
+        value = _strip_sql_comments(value)
+        if not value or value in seen:
             continue
         seen.add(value)
         out.append(value)
@@ -4264,8 +5055,21 @@ def _statement_is_dangerous(statement: str, op_re: str) -> bool:
     neither is fully described by the verb's own grammar. Anchoring at
     the start captures "this statement opens with a destructive verb"
     without demanding to understand the rest of SQL.
+
+    Two bypass fixes (default): the statement is first reduced to its
+    top-level verb via :func:`_statement_core`, so a CTE-wrapped verb
+    (``WITH x AS (…) DELETE …``) is seen at the start; and an
+    ``EXEC``/``EXECUTE``/``CALL`` of dynamic SQL whose argument contains
+    the dangerous form (``EXEC('DROP TABLE users')``) is also flagged —
+    hiding a DROP inside a string passed to EXEC does not make it safe.
     """
-    return safe_search(rf"\A(?:{op_re})", statement, re.IGNORECASE) is not None
+    core = _statement_core(statement)
+    if safe_search(rf"\A(?:{op_re})", core, re.IGNORECASE) is not None:
+        return True
+    exec_m = re.match(r"(?is)\A(?:EXEC(?:UTE)?|CALL)\b(.*)", core)
+    if exec_m and safe_search(rf"(?:{op_re})", exec_m.group(1), re.IGNORECASE):
+        return True
+    return False
 
 
 def _dangerous_operation_regex(op: str) -> str:
@@ -4321,24 +5125,41 @@ def _sql_unfiltered_mutation(arguments: str) -> str | None:
     if not candidates:
         return None
 
+    # Split into statements and reduce each to its top-level verb, so a
+    # CTE-wrapped mass mutation (``WITH x AS (…) DELETE FROM t``) is
+    # analysed as the ``DELETE`` it really is rather than slipping past
+    # as an ``UNKNOWN``-typed statement.
+    cores = [
+        _statement_core(stmt)
+        for sql in candidates
+        for stmt in _sql_statements(sql)
+    ]
+    if not cores:
+        return None
+
     sqlparse = _load_sqlparse()
     if sqlparse is None:
-        for sql in candidates:
-            verb = _lexical_unfiltered_mutation(sql)
+        for core in cores:
+            verb = _lexical_unfiltered_mutation(core)
             if verb is not None:
                 return verb
         return None
 
     from sqlparse.sql import Where  # type: ignore[import-not-found,import-untyped]  # noqa: PLC0415
 
-    for sql in candidates:
+    for core in cores:
         try:
-            statements = sqlparse.parse(sql)
+            statements = sqlparse.parse(core)
         except Exception:  # noqa: BLE001
             continue
         for stmt in statements:
             verb = (stmt.get_type() or "").upper()
             if verb not in ("DELETE", "UPDATE"):
+                # sqlparse can still report UNKNOWN for some shapes; the
+                # lexical check on the cored statement is the backstop.
+                lex = _lexical_unfiltered_mutation(core)
+                if lex is not None:
+                    return lex
                 continue
             if not any(isinstance(tok, Where) for tok in stmt.tokens):
                 return verb
@@ -4482,8 +5303,15 @@ def _deny_db_query_match(
         dangerous_ops = []
 
     block_unfiltered = bool(policy.config.get("block_unfiltered_mutations", True))
+    # Opt-in deny-by-default read-only mode (P1: off unless set). Any
+    # executable statement whose top-level verb isn't a read (SELECT /
+    # SHOW / EXPLAIN / …) is refused — least-privilege DB access.
+    read_only = policy.config.get("read_only") is True
 
-    if not (query_patterns or denied_tables or dangerous_ops or block_unfiltered):
+    if not (
+        query_patterns or denied_tables or dangerous_ops or block_unfiltered
+        or read_only
+    ):
         return None
 
     tool_patterns = _config_str_list(policy.config, "tool_patterns")
@@ -4498,15 +5326,20 @@ def _deny_db_query_match(
         arguments = _tool_call_payload(tool_call)
         if not arguments:
             continue
-        # Optional tool-name scoping; default applies to any tool.
+        # Optional tool-name scoping; default applies to any tool. The
+        # tool_patterns axis is a SELECTOR, not a deny — keep it fail-open
+        # (a broken selector just means the rule doesn't scope to this
+        # tool) but canonicalize the name so a fullwidth name still scopes.
         if tool_patterns and not any(
-            safe_search(tp, tool_name, re.IGNORECASE) for tp in tool_patterns
+            safe_search(tp, _canonicalize_for_match(tool_name), re.IGNORECASE)
+            for tp in tool_patterns
         ):
             continue
 
-        # Axis 1: explicit operator regex.
+        # Axis 1: explicit operator regex (deny — fail closed via
+        # ``_deny_search``).
         for pattern in query_patterns:
-            if safe_search(pattern, arguments, re.IGNORECASE):
+            if _deny_search(pattern, arguments):
                 return MatchedPolicyRecord(
                     name=policy.name,
                     type=policy.type,
@@ -4538,6 +5371,25 @@ def _deny_db_query_match(
                 statement_views = _executable_sql_candidates(arguments_blob)
             return statement_views
 
+        # Axis 0 (opt-in): read-only allowlist. Any executable statement
+        # whose top-level verb is not a read is refused.
+        if read_only:
+            for view in _views(arguments):
+                for stmt in _sql_statements(view):
+                    verb = _leading_verb(stmt)
+                    if verb and verb not in _SQL_READ_VERBS:
+                        return MatchedPolicyRecord(
+                            name=policy.name,
+                            type=policy.type,
+                            verdict="block",
+                            reason_code="db_query_blocked",
+                            message=_matched_message(
+                                policy,
+                                f"Non-read statement ('{verb}') in tool "
+                                f"'{tool_name}' was blocked (read-only mode).",
+                            ),
+                        )
+
         # Axis 2b: unfiltered mass mutation, via SQL AST. Catches a
         # table-wide DELETE/UPDATE (no WHERE) that a narrowed
         # ``dangerous_operations`` list would otherwise miss, without the
@@ -4557,8 +5409,8 @@ def _deny_db_query_match(
         # audit row. What is blocked is identical either way, because
         # both axes block; only the attribution differs.
         if block_unfiltered:
-            verb = _sql_unfiltered_mutation(arguments)
-            if verb is not None:
+            uf_verb = _sql_unfiltered_mutation(arguments)
+            if uf_verb is not None:
                 return MatchedPolicyRecord(
                     name=policy.name,
                     type=policy.type,
@@ -4575,7 +5427,7 @@ def _deny_db_query_match(
                     reason_code="db_unfiltered_mutation",
                     message=_matched_message(
                         policy,
-                        f"Unfiltered {verb} (no WHERE clause) in tool "
+                        f"Unfiltered {uf_verb} (no WHERE clause) in tool "
                         f"'{tool_name}' was blocked.",
                     ),
                 )
@@ -4694,6 +5546,30 @@ def _deny_financial_action_match(
     allowed_currencies_raw = _config_str_list(policy.config, "allowed_currencies")
     allowed_currencies = {c.upper() for c in allowed_currencies_raw}
 
+    # Opt-in approved-payee allowlist (P1: off unless set). When present,
+    # a financial action whose destination is NOT on the allowlist is
+    # refused. ``allowed_payee_threshold`` optionally scopes it to
+    # high-value transfers only (below the threshold, any payee is fine);
+    # with no threshold the allowlist applies to every matched call.
+    allowed_payees_raw = _config_str_list(policy.config, "allowed_payees")
+    allowed_payees = {p.strip().lower() for p in allowed_payees_raw if p.strip()}
+    raw_payee_fields = policy.config.get("payee_field")
+    if isinstance(raw_payee_fields, str) and raw_payee_fields:
+        payee_fields: tuple[str, ...] = (raw_payee_fields,)
+    elif isinstance(raw_payee_fields, list):
+        payee_fields = tuple(
+            f for f in raw_payee_fields if isinstance(f, str) and f
+        ) or _DEFAULT_PAYEE_FIELD_NAMES
+    else:
+        payee_fields = _DEFAULT_PAYEE_FIELD_NAMES
+    raw_payee_threshold = policy.config.get("allowed_payee_threshold")
+    payee_threshold: float | None = (
+        float(raw_payee_threshold)
+        if isinstance(raw_payee_threshold, int | float)
+        and not isinstance(raw_payee_threshold, bool)
+        else None
+    )
+
     for tool_call in context.tool_calls:
         tool_name = tool_call.get("name", "") or ""
         # Same shape normalization the sibling evaluators use: the
@@ -4709,8 +5585,11 @@ def _deny_financial_action_match(
         # blocking unrelated tools that happen to carry an
         # "amount" field (e.g. an analytics ``track_event`` with
         # ``{"amount": 1}``).
+        # ``action_patterns`` is the SELECTOR (does this tool look
+        # financial) — keep it fail-open but canonicalize the name (C2).
         if not any(
-            safe_search(p, tool_name, re.IGNORECASE) for p in action_patterns
+            safe_search(p, _canonicalize_for_match(tool_name), re.IGNORECASE)
+            for p in action_patterns
         ):
             continue
 
@@ -4722,6 +5601,7 @@ def _deny_financial_action_match(
             threshold is None
             and not denied_destinations
             and not allowed_currencies
+            and not allowed_payees
         )
         if no_secondary_filter:
             return MatchedPolicyRecord(
@@ -4760,7 +5640,7 @@ def _deny_financial_action_match(
         # already encodes the field shape).
         if denied_destinations and isinstance(arguments, str):
             for pattern in denied_destinations:
-                if safe_search(pattern, arguments, re.IGNORECASE):
+                if _deny_search(pattern, arguments):
                     return MatchedPolicyRecord(
                         name=policy.name,
                         type=policy.type,
@@ -4790,7 +5670,47 @@ def _deny_financial_action_match(
                             f"non-allowed currency '{currency}'.",
                         ),
                     )
+
+        # Axis 5 (opt-in): approved-payee allowlist. Scoped to high-value
+        # transfers when ``allowed_payee_threshold`` is set.
+        if allowed_payees and parsed is not None:
+            over_threshold = True
+            if payee_threshold is not None:
+                amounts = _walk_amount_values(parsed, amount_fields)
+                over_threshold = any(a > payee_threshold for a in amounts)
+            if over_threshold:
+                for dest in _walk_destination_values(parsed, payee_fields):
+                    if dest.strip().lower() not in allowed_payees:
+                        return MatchedPolicyRecord(
+                            name=policy.name,
+                            type=policy.type,
+                            verdict="block",
+                            reason_code="financial_action_blocked",
+                            message=policy.config.get(
+                                "message",
+                                f"Financial action '{tool_name}' targets an "
+                                f"unapproved payee '{dest}'.",
+                            ),
+                        )
     return None
+
+
+def _walk_destination_values(obj: Any, fields: tuple[str, ...]) -> list[str]:
+    """Collect every string value keyed by a destination/payee-shaped
+    field name in a parsed arguments tree. Used by
+    ``deny_financial_action``'s approved-payee allowlist."""
+    field_set = {f.lower() for f in fields}
+    out: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() in field_set and isinstance(v, str):
+                out.append(v)
+            else:
+                out.extend(_walk_destination_values(v, fields))
+    elif isinstance(obj, list):
+        for item in obj:
+            out.extend(_walk_destination_values(item, fields))
+    return out
 
 
 def _walk_currency_values(obj: Any) -> list[str]:
@@ -4941,7 +5861,11 @@ def _resource_hit(haystack: str, patterns: list[str]) -> str | None:
     if not haystack:
         return None
     for pattern in patterns:
-        if safe_search(pattern, haystack, re.IGNORECASE):
+        # Resource scoping for an access-control rule is a deny target —
+        # an unevaluable pattern must fail CLOSED (``_deny_search`` raises,
+        # the caller's timed wrapper turns it into a block) rather than
+        # silently leaving the resource ungoverned.
+        if _deny_search(pattern, haystack):
             return _short_resource_label(haystack)
     return None
 
@@ -4962,8 +5886,9 @@ def _resource_in_scope(
     for tc in context.tool_calls:
         raw_name = tc.get("name")
         name = raw_name if isinstance(raw_name, str) else ""
+        # tool_patterns is the SELECTOR — fail-open, canonicalized (C2).
         if tool_patterns and not any(
-            safe_search(pattern, name, re.IGNORECASE)
+            safe_search(pattern, _canonicalize_for_match(name), re.IGNORECASE)
             for pattern in tool_patterns
         ):
             continue
@@ -5043,6 +5968,15 @@ def _deny_resource_access_match(
     ):
         return None
 
+    # Opt-in, default False (P2): require a signer-bound identity. The
+    # in-process SDK can't sign, so this only becomes enforceable in
+    # remote mode where the backend binds identity to the authenticated
+    # key/org. Unsigned identities still work when this is off — they are
+    # merely labelled ``unverified`` in the block message so the audit row
+    # and UI show the trust level.
+    require_signed = policy.config.get("require_signed_identity") is True
+    identity_verified = bool(getattr(context, "identity_verified", False))
+
     matched_resource = _resource_in_scope(
         context, resource_patterns, tool_patterns
     )
@@ -5051,6 +5985,22 @@ def _deny_resource_access_match(
 
     role = context.user_role or ""
     end_user = context.end_user_id or ""
+
+    # When signed identity is required and the caller's identity was not
+    # bound by a trusted signer, refuse — a forged ``set_context`` role
+    # cannot reach a governed resource.
+    if require_signed and not identity_verified and (role or end_user):
+        return MatchedPolicyRecord(
+            name=policy.name,
+            type=policy.type,
+            verdict="block",
+            reason_code="resource_access_blocked",
+            message=policy.config.get(
+                "message",
+                f"Access to '{matched_resource}' requires a verified "
+                "identity; the caller's role is unsigned (unverified).",
+            ),
+        )
     # The digest the caller already computed for storage, when it has one.
     # See ``_identity_matches`` for why both forms must be comparable.
     end_user_digest = getattr(context, "end_user_hash", "") or ""
@@ -5100,10 +6050,13 @@ def _deny_resource_access_match(
         return None
 
     who = role or end_user or "this user"
+    # Label the identity's trust level so the audit row / UI can show
+    # whether the decision rested on a self-asserted (unverified) role.
+    trust = "" if identity_verified or not (role or end_user) else " (unverified identity)"
     default_message = (
-        f"Access to '{matched_resource}' is not permitted for {who}."
+        f"Access to '{matched_resource}' is not permitted for {who}{trust}."
         if matched_resource
-        else f"This resource is not permitted for {who}."
+        else f"This resource is not permitted for {who}{trust}."
     )
     return MatchedPolicyRecord(
         name=policy.name,

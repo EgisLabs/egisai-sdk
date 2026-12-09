@@ -218,6 +218,13 @@ class FakeBackend:
         # tests can assert the sync worker's polling behavior.
         self.usage_response: dict[str, Any] | None = None
         self.usage_calls = 0
+        # Remote governance decision endpoint (0.94.0). ``decision_status``
+        # lets a test simulate an outage (503 / 500) or absence (404);
+        # ``decision_response`` scripts the verdict; every request body
+        # lands on ``decision_requests``.
+        self.decision_status: int = 200
+        self.decision_response: dict[str, Any] = {"verdict": "allow"}
+        self.decision_requests: list[dict[str, Any]] = []
         self._next_agent_serial = 100
 
     def set_rules(
@@ -325,6 +332,25 @@ class FakeBackend:
             }
             self.ensured_agents.append(agent)
             return httpx.Response(200, json={**agent, "created": True})
+        if path.endswith("/v1/sdk/decision"):
+            import json
+
+            try:
+                self.decision_requests.append(
+                    json.loads(request.content.decode())
+                )
+            except Exception:
+                self.decision_requests.append({})
+            if self.decision_status != 200:
+                reason = (
+                    "pii_engine_unavailable"
+                    if self.decision_status == 503
+                    else "error"
+                )
+                return httpx.Response(
+                    self.decision_status, json={"reason": reason}
+                )
+            return httpx.Response(200, json=self.decision_response)
         if path.endswith("/v1/sdk/events"):
             import json
 

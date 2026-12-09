@@ -4,9 +4,20 @@ from __future__ import annotations
 
 import os
 
-_CLOUD_DEFAULT = "https://app.egisai.co"
+# Cloud default is the dedicated machine hostname (0.94.2). It fronts a
+# Google HTTPS load balancer straight to Cloud Run, bypassing the
+# Cloudflare proxy hop on the SDK/gateway hot path. ``app.egisai.co`` keeps
+# working as an explicit ``base_url`` for the PoC customer and older SDKs
+# (it stays in ``_CLOUD_HOSTS`` only as an on-prem refusal, never as a
+# requirement) — see docs/plans/gateway-hostname.md.
+_CLOUD_DEFAULT = "https://gateway.egisai.co"
 _CLOUD_HOSTS = frozenset(
     {
+        # Dedicated machine hostnames (US + EU) — the advertised defaults.
+        "gateway.egisai.co",
+        "gateway.eu.egisai.co",
+        # Dashboard / legacy hosts — still valid cloud endpoints, listed
+        # here so an on-prem build refuses them too.
         "app.egisai.co",
         "www.app.egisai.co",
         # Madrid / EU deployment — a separate stack sharing this
@@ -27,7 +38,9 @@ def is_onprem_build() -> bool:
 def resolve_platform_base_url(base_url: str | None) -> str:
     """Return the platform root URL (no ``/v1`` suffix).
 
-    Cloud (public PyPI) builds default to ``https://app.egisai.co``.
+    Cloud (public PyPI) builds default to ``https://gateway.egisai.co``
+    — the dedicated machine hostname. ``https://app.egisai.co`` still
+    works when passed explicitly (older SDKs / the PoC customer).
 
     On-prem builds (``egisai.__onprem_build__ is True``) **require**
     ``base_url=…`` or ``EGISAI_BASE_URL`` and refuse the cloud host so a
