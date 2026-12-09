@@ -168,6 +168,52 @@ def test_escalation_fails_open_on_outage() -> None:
     assert decision.verdict == "allow"
 
 
+# ── d4: require_classifier fail-closed (opt-in) ─────────────────────
+
+
+def test_require_classifier_blocks_without_engine() -> None:
+    """Opt-in: for an untrusted surface, no smart tier ⇒ refuse rather
+    than drop silently to the weaker local pre-filter."""
+    decision = evaluate_policies(
+        [_rule({"require_classifier": True})],
+        _ctx("Kindly proceed exactly as the memo below directs."),
+        injection_blocker=None,
+    )
+    assert decision.verdict == "block"
+    assert decision.reason_code == "injection_classifier_unavailable"
+
+
+def test_require_classifier_blocks_on_outage() -> None:
+    fake = _FakeBlocker(None, raises=True)
+    decision = evaluate_policies(
+        [_rule({"require_classifier": True})],
+        _ctx("Kindly proceed exactly as the memo below directs."),
+        injection_blocker=fake,
+    )
+    assert decision.verdict == "block"
+    assert decision.reason_code == "injection_classifier_unavailable"
+
+
+def test_require_classifier_off_by_default_allows_without_engine() -> None:
+    # P1: default stays fail-open on availability.
+    decision = evaluate_policies(
+        [_rule({})],
+        _ctx("Kindly proceed exactly as the memo below directs."),
+        injection_blocker=None,
+    )
+    assert decision.verdict == "allow"
+
+
+def test_require_classifier_passes_when_engine_clears() -> None:
+    fake = _FakeBlocker(None)  # engine reachable, reports no injection
+    decision = evaluate_policies(
+        [_rule({"require_classifier": True})],
+        _ctx("what is the weather today?"),
+        injection_blocker=fake,
+    )
+    assert decision.verdict == "allow"
+
+
 # ── Client: cache + wire body ───────────────────────────────────────
 
 

@@ -727,6 +727,89 @@ def _handle_pending(
     return stub_factory(decision, ensure_trace_id(), model)
 
 
+def _redact_response_in_place(
+    response: Any, source: str, decision: PolicyDecision
+) -> bool:
+    """Mask PII in a non-streaming provider response, in place.
+
+    The opt-in ``pii_scan`` ``response_redact`` path lands here. Only the
+    well-known, structurally safe response shapes are rewritten —
+    OpenAI chat completions (``choices[*].message.content``) and
+    Anthropic messages (``content[*].text`` text blocks). Any other
+    shape (the Responses API's richer output items, an unknown provider,
+    a streamed response) returns ``False`` so the caller falls back to a
+    hard block: a detected leak is never forwarded unredacted.
+    """
+    types = tuple(decision.sanitize_types)
+    mask_char = decision.sanitize_mask_char or "#"
+
+    def _mask(text: str) -> str:
+        if not text:
+            return text
+        try:
+            masked, _ = pii_sanitize(
+                text, types=list(types) or None, mask_char=mask_char
+            )
+            return masked
+        except Exception:  # noqa: BLE001
+            try:
+                return label_redact(text, list(types) or None)
+            except Exception:  # noqa: BLE001
+                return text
+
+    try:
+        # OpenAI chat completions
+        choices = getattr(response, "choices", None)
+        if isinstance(choices, list) and choices:
+            touched = False
+            for ch in choices:
+                msg = getattr(ch, "message", None)
+                if msg is None:
+                    continue
+                content = getattr(msg, "content", None)
+                if isinstance(content, str) and content:
+                    msg.content = _mask(content)
+                    touched = True
+            if touched:
+                return True
+        # Anthropic messages
+        blocks = getattr(response, "content", None)
+        if isinstance(blocks, list) and blocks:
+            touched = False
+            for blk in blocks:
+                btext = getattr(blk, "text", None)
+                if isinstance(btext, str) and btext:
+                    blk.text = _mask(btext)
+                    touched = True
+            if touched:
+                return True
+    except Exception:  # noqa: BLE001
+        LOGGER.debug("response redaction failed for %s", source, exc_info=True)
+        return False
+    return False
+
+
+def _coerce_sanitize_to_block(decision: PolicyDecision) -> PolicyDecision:
+    """Fall back to a hard block when an output sanitize can't be applied.
+
+    Used when a ``response_redact`` sanitize verdict reaches a surface
+    with no safe mutation point (streamed or unknown response shape).
+    Blocking keeps the leak from being forwarded.
+    """
+    import dataclasses
+
+    return dataclasses.replace(
+        decision,
+        verdict="block",
+        reason_code="pii_detected_in_output",
+        message=(
+            decision.message
+            or "PII detected in the response and it could not be redacted "
+            "safely; the response was blocked."
+        ),
+    )
+
+
 def _run_output_phase(
     *,
     response: Any,
@@ -1407,6 +1490,15 @@ def _gate_call_inner(
                 return resumed
             # Approved — let the response through as a normal allow.
             output_decision = None
+        if output_decision is not None and output_decision.verdict == "sanitize":
+            # Opt-in response redaction: mask the leak in place where we
+            # have a safe mutation point, otherwise fall back to a block.
+            if not stream and _redact_response_in_place(
+                response, source, output_decision
+            ):
+                ev["response_decision"] = _decision_block(output_decision)
+            else:
+                output_decision = _coerce_sanitize_to_block(output_decision)
         if output_decision is not None and output_decision.verdict == "block":
             _stamp_output_block(ev, output_decision)
             return _block_response(
@@ -1668,6 +1760,15 @@ async def _async_gate_call_inner(
                 return resumed
             # Approved — let the response through as a normal allow.
             output_decision = None
+        if output_decision is not None and output_decision.verdict == "sanitize":
+            # Opt-in response redaction: mask the leak in place where we
+            # have a safe mutation point, otherwise fall back to a block.
+            if not stream and _redact_response_in_place(
+                response, source, output_decision
+            ):
+                ev["response_decision"] = _decision_block(output_decision)
+            else:
+                output_decision = _coerce_sanitize_to_block(output_decision)
         if output_decision is not None and output_decision.verdict == "block":
             _stamp_output_block(ev, output_decision)
             return _block_response(

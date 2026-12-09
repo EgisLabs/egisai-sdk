@@ -78,3 +78,82 @@ def test_invalid_on_outage_value_raises() -> None:
             platform_base_url="http://fake-platform",
             on_outage="suspend",  # type: ignore[arg-type]
         )
+
+
+# ── d5: per-policy fail_closed override (opt-in) ────────────────────
+
+
+def test_per_policy_fail_closed_overrides_global_allow() -> None:
+    # Global posture is "allow", but a critical-intent rule opts into
+    # fail_closed and refuses on outage.
+    blocker = _make_blocker(_outage_handler)  # on_outage="allow"
+    match = blocker.check(
+        "wire the money",
+        {"intents": ["authorize a wire transfer"], "fail_closed": True},
+    )
+    assert match is not None
+    assert match.intent == "<judge unavailable>"
+
+
+def test_per_policy_fail_closed_off_by_default() -> None:
+    # P1: without fail_closed, global "allow" still fails open on outage.
+    blocker = _make_blocker(_outage_handler)
+    match = blocker.check(
+        "wire the money",
+        {"intents": ["authorize a wire transfer"]},
+    )
+    assert match is None
+
+
+def test_per_policy_fail_closed_irrelevant_when_judge_up() -> None:
+    blocker = _make_blocker(_ok_no_match_handler)
+    match = blocker.check(
+        "what is the capital of France?",
+        {"intents": ["authorize a wire transfer"], "fail_closed": True},
+    )
+    assert match is None
+
+
+# ── d5: evaluator-level fail-closed when NO judge is configured ─────
+
+
+def test_semantic_guard_no_blocker_fail_closed_blocks() -> None:
+    from egisai.policy.engine import (
+        PolicyContext,
+        PolicyRule,
+        evaluate_policies,
+    )
+
+    rule = PolicyRule(
+        id=None, name="critical", type="semantic_guard", tenant=None,
+        config={"intents": ["authorize a wire transfer"], "fail_closed": True},
+        phase="request",
+    )
+    ctx = PolicyContext(
+        tenant="t", model="m", prompt_text="wire the money",
+        prompt_chars=14, stream=False,
+    )
+    # No semantic_blocker passed → judge unavailable → fail closed.
+    d = evaluate_policies([rule], ctx, None, surfaces=("model",))
+    assert d.verdict == "block"
+    assert d.reason_code == "semantic_judge_unavailable"
+
+
+def test_semantic_guard_no_blocker_off_by_default() -> None:
+    from egisai.policy.engine import (
+        PolicyContext,
+        PolicyRule,
+        evaluate_policies,
+    )
+
+    rule = PolicyRule(
+        id=None, name="advisory", type="semantic_guard", tenant=None,
+        config={"intents": ["authorize a wire transfer"]},
+        phase="request",
+    )
+    ctx = PolicyContext(
+        tenant="t", model="m", prompt_text="wire the money",
+        prompt_chars=14, stream=False,
+    )
+    d = evaluate_policies([rule], ctx, None, surfaces=("model",))
+    assert d.verdict == "allow"

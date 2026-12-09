@@ -171,6 +171,7 @@ def handshake(
     env: str,
     sdk_version: str,
     runtime: dict[str, Any] | None = None,
+    governance_mode: str | None = None,
 ) -> dict[str, Any]:
     """Authenticate the API key and (optionally) stamp runtime.
 
@@ -187,6 +188,10 @@ def handshake(
     }
     if runtime:
         payload["runtime"] = runtime
+    # Governance mode (0.94.0) — where this process evaluates policy.
+    # Older backends ignore the unknown key.
+    if governance_mode:
+        payload["governance_mode"] = governance_mode
     r = _retry_on_429(
         "handshake",
         lambda: get_client().post("/v1/sdk/handshake", json=payload),
@@ -340,6 +345,7 @@ def ensure_agent(
     tool_bundle_hash: str | None = None,
     model: str | None = None,
     init_app: str | None = None,
+    governance_mode: str | None = None,
 ) -> dict[str, Any]:
     """Find-or-create an agent in the caller's org by name. Idempotent.
 
@@ -416,6 +422,8 @@ def ensure_agent(
         payload["model"] = model
     if init_app:
         payload["init_app"] = init_app
+    if governance_mode:
+        payload["governance_mode"] = governance_mode
     # DEBUG breadcrumb so a developer staring at an empty Provenance
     # card on the dashboard can confirm "yes, the SDK actually shipped
     # the fingerprint" without reaching for tcpdump. Off by default;

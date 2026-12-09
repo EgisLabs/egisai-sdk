@@ -1220,7 +1220,7 @@ def _ensure_agent_id(
             return None
         try:
             from egisai._backend import ensure_agent
-            from egisai._config import get_config_optional
+            from egisai._config import get_config_optional, governance_label
             from egisai._runtime import collect_runtime_fingerprint
 
             cfg = get_config_optional()
@@ -1246,6 +1246,7 @@ def _ensure_agent_id(
                 tool_bundle_hash=tool_bundle_hash,
                 model=model,
                 init_app=cfg.app,
+                governance_mode=governance_label(cfg),
             )
             agent_id = payload.get("id")
             if isinstance(agent_id, str) and agent_id:

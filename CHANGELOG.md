@@ -7,6 +7,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.94.2] — 2026-12-08
+
+### Changed
+
+- **Default cloud endpoint is now `https://gateway.egisai.co`.** The SDK
+  and inline gateway talk to a dedicated machine hostname that fronts a
+  Google HTTPS load balancer straight to Cloud Run, bypassing the
+  Cloudflare proxy hop that added ~50 ms per call on the hot path. No
+  code change is needed to pick this up — `egisai.init(...)` uses the new
+  host automatically. `https://app.egisai.co` keeps working unchanged
+  when passed explicitly (`base_url="https://app.egisai.co"` or
+  `EGISAI_BASE_URL`), so existing deployments and the PoC customer are
+  unaffected. EU stacks target `https://gateway.eu.egisai.co` (set
+  `base_url` / `EGISAI_BASE_URL`, or read it from the handshake's
+  `gateway_base_url`). On-prem is unaffected — it still requires an
+  explicit `base_url` and refuses every cloud host (now including the
+  gateway hosts).
+
+### Performance
+
+- **Normalization is memoized on the input hot path.** The shared text
+  normalizers in `policy/_text_norm` (`normalize_for_detection`,
+  `fold_for_matching`, `normalize_for_pii`) now cache their results in a
+  bounded, thread-safe LRU keyed by a digest of the input (never the raw
+  text), bounded by both an entry count and a total byte budget. Within a
+  decision the same prompt is normalized once per detector family; the
+  cache collapses those to a single pass. Output is byte-identical, so
+  verdicts are unchanged (frozen-tier catch 86.6% / wrong-block 0.5%,
+  same as 0.94.1).
+
+---
+
+## [0.94.1] — 2026-12-08
+
+### Changed
+
+- **Decision client reuses one warm, pooled connection.** The remote
+  governance HTTP client now keeps its connection to the control plane
+  alive for 60s (was httpx's 5s default) and pools it, so the TLS
+  handshake is paid once instead of on every call that follows a think-
+  time gap. HTTP/2 is used automatically when the optional `h2` package
+  is installed (never a hard dependency — HTTP/1.1 keep-alive is the
+  fallback). This cuts added per-call latency on bursty agent traffic;
+  no behaviour or API change.
+
+---
+
+## [0.94.0] — 2026-12-07
+
+### Added
+
+- **Remote governance by default.** `egisai.init()` now defaults to
+  `governance="remote"`: each captured call's context is sent to the Egis
+  control plane (`POST /v1/sdk/decision`), which runs the full policy
+  engine server-side and returns a verdict the SDK enforces before it
+  makes the provider call. Policy logic is always the latest without an
+  SDK upgrade. `governance="local"` keeps the fully in-process engine, and
+  `local_pii=True` runs `pii_scan` in-process (masking before the decision
+  call) while everything else is remote. The NER model is no longer
+  downloaded unless `local_pii`/local is in effect.
+- **Visible, fail-safe outage handling.** A control-plane outage falls back
+  to the in-process engine and is surfaced (stderr + a one-time startup
+  warning the dashboard shows). In remote mode, if PII can't be verified
+  locally during an outage the call fails **closed**, never silently open.
+- **Per-agent governance mode** (`remote` / `remote+local_pii` / `local`)
+  is reported at handshake / agent-ensure and shown on the Agents page and
+  identity modal.
+- **`allow_model`**: version/namespace normalization — an allowlist entry
+  `gpt-4o` now admits `openai/gpt-4o` and the dated snapshot
+  `gpt-4o-2024-08-06` (case-preserving, never widening across families),
+  plus explicit glob entries (`gpt-4o*`).
+- **`deny_regex` / `deny_output_regex`**: accept an additive `patterns`
+  list (match any) alongside the single `pattern`.
+- **`deny_tool_call`**: opt-in `allowed_tools` deny-by-default allowlist.
+- **`deny_bash_command`**: opt-in `allowed_binaries` tokenized allowlist and
+  opt-in `block_obfuscation` (base64/`$IFS`/`eval $()` catches).
+- **`deny_resource_access`**: opt-in `require_signed_identity`; unsigned
+  self-asserted roles keep working but are labelled `unverified`.
+
+### Fixed
+
+- **Deny patterns fail closed (C1).** Every operator-supplied deny pattern
+  (tool name/arguments, MCP target, DB query, financial destination,
+  resource id) now routes through `safe_search_or_raise`, so a pattern the
+  ReDoS guard rejects refuses the call instead of silently matching nothing.
+- **Unicode canonicalization (C2).** Deny matching now NFKC-folds and strips
+  zero-width characters first, so a forbidden term can't slip past with
+  fullwidth letters or an invisible joiner wedged mid-word. Ordinary
+  accented text does not over-match.
+- **`deny_mcp_call` host allowlisting.** `allowed_servers` now matches on the
+  parsed host (exact or subdomain suffix) instead of a raw substring, so an
+  entry `acme.io` admits `prod.acme.io` but not the look-alike
+  `prod-evil.attacker.io`.
+
 ## [0.93.0] — 2026-12-07
 
 ### Fixed
