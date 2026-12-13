@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.95.0] — 2026-12-13
+
+### Added
+
+- **Each step of an agent loop now records what it added.** Agent loops
+  re-send the whole conversation on every model call, so the audit
+  preview of every step opened with the original prompt — a PII
+  redaction on a tool result in the middle of a run looked like it
+  happened on the first prompt. Model-call events now also carry
+  `turn_preview`: only what arrived after the model's previous message
+  (tool results, labelled by tool name, or the user's new message),
+  label-redacted like every other preview and capped at 2 KB. On a
+  `sanitize`, `turn_preview_before` holds the pre-mask view of the new
+  part and `redaction_scope` says whether the masked data was `new` in
+  this call, re-sent from `earlier` calls, or `both`. Covers OpenAI
+  Chat and Responses, Anthropic Messages and Gemini payloads. The
+  existing `prompt_preview` is unchanged, as are all verdicts.
+  Redaction of the new part is bounded to a 4 KB window and runs only
+  on multi-turn calls; if the PII engine cannot redact it, the preview
+  is dropped rather than sent raw.
+
+### Security
+
+- **Plaintext http to a public control-plane host is refused.** The API
+  key, prompts and policy decisions travel to `base_url`, so `init()`
+  now raises if it is `http://` to a public host. Loopback, private
+  IPs, single-label (docker-compose) names and `.local` / `.internal` /
+  `.lan` / `.localhost` / `.home.arpa` hosts stay allowed; on-prem
+  builds only warn. Set `EGISAI_ALLOW_INSECURE_HTTP=1` to opt out
+  deliberately.
+- **A garbled or unauthorised verdict no longer fails open.** A
+  `/v1/sdk/decision` reply with a missing or unknown verdict, a
+  non-object body, or HTTP 401 / 403 used to be read as `allow`. These
+  are now treated as a control-plane outage: governance falls back to
+  the last synced policies locally (and the error is logged), exactly as
+  for a network failure.
+
 ## [0.94.7] — 2026-12-09
 
 ### Fixed

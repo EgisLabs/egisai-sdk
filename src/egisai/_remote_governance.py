@@ -99,6 +99,11 @@ def _env_float(name: str, default: float, *, lo: float = 0.0) -> float:
     return max(lo, parsed)
 
 
+#: Verdicts the control plane can return. Anything else is treated as a
+#: malformed answer (local fallback), never as an implicit allow.
+_KNOWN_VERDICTS = frozenset({"allow", "block", "sanitize", "pending_approval"})
+
+
 class RemoteOutage(Exception):
     """The control plane never produced a decision for this call.
 
@@ -314,6 +319,20 @@ class RemoteGovernor:
             # but defend here too: treat as outage so we fall back.
             self._note_outage("HTTP 404")
             raise RemoteOutage("HTTP 404")
+        if status in (401, 403):
+            # The control plane refused our credential (revoked / unknown
+            # / expired key, or a wrong-tenant key). This is not a
+            # verdict and must never read as "allow": fall back to the
+            # in-process engine, which still enforces the last synced
+            # policies, and say so loudly.
+            LOGGER.error(
+                "[egisai] /v1/sdk/decision rejected the API key (HTTP %s). "
+                "Governance is running on the last synced policies only — "
+                "rotate or restore the key.",
+                status,
+            )
+            self._note_outage(f"HTTP {status} auth-rejected")
+            raise RemoteOutage(f"HTTP {status} auth-rejected")
         if status >= 400:
             LOGGER.error(
                 "[egisai] /v1/sdk/decision rejected the request (HTTP %s) — "
@@ -330,13 +349,28 @@ class RemoteGovernor:
         # ``cacheable`` defaults True so an old backend that omits it is
         # unaffected; the backend sets it False when a rate_limit /
         # budget_limit rule is in scope so every call is counted.
+        if not isinstance(data, dict):
+            self._note_outage("bad-payload")
+            raise RemoteOutage("bad-payload")
+        # A decision without a recognised verdict is not an answer. The
+        # old ``or "allow"`` turned a truncated / garbled / proxied body
+        # into a silent pass; now it falls back to the local engine.
+        verdict = data.get("verdict")
+        if not isinstance(verdict, str) or verdict not in _KNOWN_VERDICTS:
+            LOGGER.error(
+                "[egisai] /v1/sdk/decision returned no valid verdict (%r) — "
+                "falling back to local governance.",
+                verdict,
+            )
+            self._note_outage("bad-verdict")
+            raise RemoteOutage("bad-verdict")
         cacheable = bool(data.get("cacheable", True))
         return self._decision_from_payload(data), cacheable
 
     def _decision_from_payload(self, data: dict[str, Any]) -> Any:
         from egisai.policy.engine import MatchedPolicyRecord, PolicyDecision
 
-        verdict = str(data.get("verdict") or "allow")
+        verdict = str(data["verdict"])
         reason_code = data.get("reason_code")
         message = data.get("message")
         matched_raw = data.get("matched_rules") or []

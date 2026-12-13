@@ -69,9 +69,70 @@ def resolve_platform_base_url(base_url: str | None) -> str:
                 f"the cloud host {host!r}. Set base_url / EGISAI_BASE_URL "
                 "to your on-prem control plane."
             )
+        _check_transport(resolved, onprem=True)
         return resolved.rstrip("/")
 
-    return (resolved or _CLOUD_DEFAULT).rstrip("/")
+    final = (resolved or _CLOUD_DEFAULT).rstrip("/")
+    _check_transport(final, onprem=False)
+    return final
+
+
+def _host_is_local(host: str) -> bool:
+    """Loopback, private / link-local IPs, and internal-only names.
+
+    Plain http to these never crosses the public internet: a local dev
+    backend, a docker-compose service name (single label), or a
+    ``.local`` / ``.internal`` / ``.localhost`` / ``.lan`` host.
+    """
+    import ipaddress
+
+    if not host:
+        return False
+    if host in ("localhost",):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return "." not in host or host.endswith(
+            (".local", ".internal", ".localhost", ".lan", ".home.arpa")
+        )
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def _check_transport(url: str, *, onprem: bool) -> None:
+    """Refuse plaintext http to a public host.
+
+    The API key (``Authorization: Bearer egis_…``), prompts and policy
+    decisions all travel to this URL, so plaintext to anything that can
+    be reached across the internet hands them to every hop on the path.
+    Local / internal targets stay allowed. ``EGISAI_ALLOW_INSECURE_HTTP=1``
+    is the explicit escape hatch. On-prem builds only warn: a private
+    control plane on an internal http hostname is a deployment choice.
+    """
+    scheme = url.split("://", 1)[0].lower() if "://" in url else ""
+    if scheme != "http":
+        return
+    host = _url_host(url)
+    if _host_is_local(host):
+        return
+    if (os.getenv("EGISAI_ALLOW_INSECURE_HTTP") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return
+    message = (
+        f"egisai base_url {url!r} uses plaintext http to {host!r}. Your API "
+        "key and prompts would travel unencrypted. Use https, or set "
+        "EGISAI_ALLOW_INSECURE_HTTP=1 if this is deliberate."
+    )
+    if onprem:
+        import logging
+
+        logging.getLogger("egisai").warning("[egisai] %s", message)
+        return
+    raise RuntimeError(message)
 
 
 def _url_host(url: str) -> str:
