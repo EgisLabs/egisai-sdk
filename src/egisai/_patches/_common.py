@@ -15,6 +15,7 @@ For each governed call:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import re
 import threading
@@ -52,6 +53,7 @@ from egisai._evaluator import (
 from egisai._events import build_event, safe_preview
 from egisai._logger import enqueue
 from egisai._run import StepKind, append_step, current_run
+from egisai._turns import TurnSplit, bounded_window, redaction_scope, split_turn
 from egisai.policy import PolicyDecision, _processing, label_redact
 from egisai.policy.pii import Sanitization
 from egisai.policy.pii import sanitize as pii_sanitize
@@ -155,6 +157,83 @@ def _safe_text_preview(text: str | None) -> str | None:
     if len(redacted) <= _MAX_PREVIEW_LEN:
         return redacted
     return redacted[: _MAX_PREVIEW_LEN - 3] + "..."
+
+
+#: Raw characters of a new-turn text handed to ``label_redact``. The
+#: stored preview is capped at ``_MAX_PREVIEW_LEN`` anyway; bounding the
+#: input keeps the extra PII pass small however large a tool result is.
+_TURN_REDACT_WINDOW = 4096
+
+
+def _redact_turn_isolated(text: str) -> str | None:
+    from egisai.policy import pii as _pii
+
+    # Fresh failure flag: a degraded PII engine must make us DROP this
+    # preview, never fall back to returning the text unredacted.
+    _pii.reset_remote_failure()
+    try:
+        redacted = label_redact(bounded_window(text, _TURN_REDACT_WINDOW))
+    except Exception:  # noqa: BLE001
+        return None
+    if _pii.remote_failed():
+        return None
+    if len(redacted) <= _MAX_PREVIEW_LEN:
+        return redacted
+    return redacted[: _MAX_PREVIEW_LEN - 3] + "..."
+
+
+def _safe_turn_preview(text: str | None) -> str | None:
+    """Label-redacted, truncated preview of a new-turn text, or ``None``.
+
+    Runs in a copy of the current context so the redaction's PII-engine
+    failure flag can never leak into (or be read from) the governed
+    call's own evaluation state. Any failure drops the preview: it is a
+    display aid, and the full-conversation preview is still recorded.
+    """
+    if not text or not text.strip():
+        return None
+    try:
+        return contextvars.copy_context().run(_redact_turn_isolated, text)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _stamp_turn_preview(ev: dict, payload: Any, prompt_text: str | None) -> None:
+    """Record the part of this request that is new on this call.
+
+    ``prompt_preview`` keeps the whole conversation (routing, approvals
+    and the run headline read it). ``turn_preview`` adds just what came
+    in after the model's last message — the tool result or the user's
+    new message — so a multi-step run doesn't show the first prompt on
+    every step. Only sent when it differs from the full prompt.
+    """
+    split = split_turn(payload)
+    if split is None or split.new.strip() == (prompt_text or "").strip():
+        return
+    preview = _safe_turn_preview(split.new)
+    if preview:
+        ev["turn_preview"] = preview
+
+
+def _stamp_turn_sanitization(
+    ev: dict, before: TurnSplit | None, after: TurnSplit | None
+) -> None:
+    """After a sanitize pass: the masked new turn, its pre-mask view, and
+    whether the masked data was new on this call or already earlier."""
+    scope = redaction_scope(before, after)
+    if scope is not None:
+        ev["redaction_scope"] = scope
+    if after is None:
+        return
+    after_preview = _safe_turn_preview(after.new)
+    if after_preview:
+        ev["turn_preview"] = after_preview
+    else:
+        ev.pop("turn_preview", None)
+    if before is not None and before.new != after.new:
+        before_preview = _safe_turn_preview(before.new)
+        if before_preview:
+            ev["turn_preview_before"] = before_preview
 
 LOGGER = logging.getLogger("egisai.patches")
 
@@ -310,6 +389,7 @@ def _apply_sanitization(
 
     before_text = ev.get("_prompt_text_original") or extract_payload_text(payload)
     ev["prompt_preview_before"] = _safe_text_preview(before_text)
+    turn_before = split_turn(payload)
 
     # 1) Deterministic pass — masks regex PII locally and fills the audit
     #    counts. Idempotent, so it's safe to also run when the control
@@ -338,6 +418,7 @@ def _apply_sanitization(
 
     after_text = extract_payload_text(payload)
     ev["prompt_preview"] = _safe_text_preview(after_text)
+    _stamp_turn_sanitization(ev, turn_before, split_turn(payload))
 
     # Wire field is now ``type`` (matches the operator-facing
     # terminology used everywhere else). Backend accepts both
@@ -730,6 +811,7 @@ def _build_input_event(
     ev["prompt_chars"] = len(prompt_text or "")
     ev["prompt_preview"] = _safe_text_preview(prompt_text)
     ev["_prompt_text_original"] = prompt_text
+    _stamp_turn_preview(ev, payload, prompt_text)
     return ev
 
 
