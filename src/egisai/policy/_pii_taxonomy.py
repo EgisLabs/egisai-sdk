@@ -221,6 +221,7 @@ CANONICAL_TYPES: tuple[PiiTypeSpec, ...] = (
             "IT_FISCAL_CODE",
             "IT_IDENTITY_CARD",
             "UK_NINO",
+            "EGIS_UK_NINO",
         }),
     ),
     PiiTypeSpec(
@@ -232,7 +233,7 @@ CANONICAL_TYPES: tuple[PiiTypeSpec, ...] = (
             "affiliation (a GDPR special category of data)."
         ),
         example="French citizen",
-        presidio_entities=frozenset({"NRP"}),
+        presidio_entities=frozenset({"NRP", "EGIS_NATIONALITY"}),
     ),
     # ── Contact ────────────────────────────────────────────────────
     PiiTypeSpec(
@@ -267,7 +268,7 @@ CANONICAL_TYPES: tuple[PiiTypeSpec, ...] = (
             "locations identified by named-entity recognition."
         ),
         example="221B Baker Street, London",
-        presidio_entities=frozenset({"LOCATION"}),
+        presidio_entities=frozenset({"LOCATION", "EGIS_STREET_ADDRESS"}),
     ),
     PiiTypeSpec(
         id="url",

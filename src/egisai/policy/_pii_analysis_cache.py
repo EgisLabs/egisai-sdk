@@ -118,7 +118,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from egisai.policy import _cpu, _pii_chunker
+from egisai.policy import _cpu, _pii_chunker, _pii_truecase
 
 __all__ = [
     "Span",
@@ -463,7 +463,10 @@ def _key(text: str, entities: list[str] | None) -> str:
     """
     digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
     scope = "*" if entities is None else ",".join(sorted(entities))
-    return f"{digest}|{scope}"
+    # Truecasing changes what the model sees, so a span list computed
+    # with it on must never answer a lookup with it off (and vice versa).
+    mode = "tc" if _truecase_enabled() else "raw"
+    return f"{digest}|{scope}|{mode}"
 
 
 def analyze_cached(
@@ -652,6 +655,12 @@ def _analyze(
     thing this engine must never do (security-and-compliance rule 4).
     """
     _started = time.perf_counter()
+    # The model reads a truecased copy (known lowercase names / places
+    # capitalised; same length, so offsets are unchanged) — see
+    # ``_pii_truecase``. Only when the model actually runs: the
+    # regex-only pass is case-insensitive where it needs to be already.
+    if need_ner and _truecase_enabled():
+        text = _pii_truecase.truecase_for_ner(text)
     with _get_gate():
         # Keep the decision trace long enough to see whether nearby
         # words supported the hit. The trace is reduced to a bool below
@@ -672,6 +681,13 @@ def _analyze(
             context=_context_supported(r),
         )
         for r in results
+    )
+
+
+def _truecase_enabled() -> bool:
+    """Kill switch: ``EGISAI_PII_TRUECASE=0`` restores case-sensitive NER."""
+    return os.environ.get("EGISAI_PII_TRUECASE", "1").strip().lower() not in (
+        "0", "false", "no", "off",
     )
 
 

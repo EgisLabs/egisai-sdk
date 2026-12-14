@@ -89,7 +89,10 @@ _KEY_PREFIX_RE = re.compile(
     # ticket pasted into a chat. All are long, high-entropy and
     # unmistakable once the prefix is recognised.
     r"(?:"
-    r"sk|pk|api|key|token|secret|bearer|ghp|gho|ghu|ghs|ghr|glpat|"
+    # ``sk``/``pk`` in any case: an upper-cased secret ("SK-…") is still
+    # the secret. The other prefixes stay exact-case on purpose —
+    # upper-case ``TOKEN_…`` / ``KEY_…`` are everyday env-var names.
+    r"[sS][kK]|[pP][kK]|api|key|token|secret|bearer|ghp|gho|ghu|ghs|ghr|glpat|"
     r"SG\.|xox[bpsar]|eyJ|sl\.|hf|npm|pypi|do|gh|gl|shp|shpat|"
     r"sg|xoxb|xoxp|dt0|ntn|ops_|pat"
     r")"
@@ -389,7 +392,10 @@ _DOB_DATE_RE = re.compile(
         \d{4}[-/.]\d{1,2}[-/.]\d{1,2}                # 1985-04-12
       | \d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}              # 04/12/1985
       | (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)
-        [a-z]*\s+\d{1,2},?\s+\d{4}                   # April 12, 1985
+        [a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}  # April 12, 1985 / Apr. 12th 1985
+      | \d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?
+        (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)
+        [a-z]*\.?,?\s+\d{4}                          # 12 April 1985 / 1st of jan 1980
     )
     \b
     """,
@@ -1278,6 +1284,27 @@ _EU_ID_SPECS: tuple[_EuIdSpec, ...] = (
         require_context=False,
         score=0.9,
     ),
+    # ── United Kingdom ─────────────────────────────────────────────
+    # National Insurance number: two prefix letters, six digits, a
+    # suffix A–D, in any case and with the usual "AB 12 34 56 C" spacing.
+    # There is no checksum, so the format rules HMRC publishes (excluded
+    # prefix letters and pairs) are the validator, and the value is only
+    # trusted next to an NI keyword — "AB123456C" is also a plausible product
+    # code. Without one it is not emitted at all: a masked product code
+    # in a support ticket is a worse failure than a missed bare NINO.
+    _EuIdSpec(
+        entity="EGIS_UK_NINO",
+        regex=re.compile(
+            r"\b[A-Z]{2} ?\d{2} ?\d{2} ?\d{2} ?[A-D]\b", re.IGNORECASE
+        ),
+        validator=lambda raw: is_valid_uk_nino(raw),
+        context=(
+            "national insurance", "nino", "ni number", "ni:",
+            "insurance number", "insurance no",
+        ),
+        require_context=True,
+        score=0.9,
+    ),
 )
 
 #: Every EU entity this recognizer can emit — handed to Presidio as
@@ -1418,6 +1445,170 @@ class EuNationalIdRecognizer(EntityRecognizer):
         return results
 
 
+# ── UK National Insurance number ───────────────────────────────────
+
+#: HMRC never issues these prefix letters in the first / second position,
+#: nor these prefix pairs.
+_NINO_BAD_FIRST = frozenset("DFIQUV")
+_NINO_BAD_SECOND = frozenset("DFIQUVO")
+_NINO_BAD_PAIRS = frozenset({"BG", "GB", "KN", "NK", "NT", "TN", "ZZ"})
+
+
+def is_valid_uk_nino(raw: str) -> bool:
+    """HMRC format rules for a National Insurance number, any case."""
+    clean = re.sub(r"\s", "", raw).upper()
+    if not re.fullmatch(r"[A-Z]{2}\d{6}[A-D]", clean):
+        return False
+    first, second = clean[0], clean[1]
+    if first in _NINO_BAD_FIRST or second in _NINO_BAD_SECOND:
+        return False
+    return clean[:2] not in _NINO_BAD_PAIRS
+
+
+# ── Street address line ────────────────────────────────────────────
+#
+# The named-entity model finds *places* ("London") but not the street
+# line ("10 Downing Street"), and not at all in lowercase. A street line
+# has a reliable shape in English: a house number, one to four words, and
+# a street-type word. Matched case-insensitively. Function words are not
+# allowed as the name words, so "3 points on the way" or "5 of the best
+# roads" do not read as an address.
+
+_STREET_TYPES = (
+    r"street|st|road|rd|avenue|ave|lane|ln|boulevard|blvd|drive|"
+    r"terrace|crescent|highway|hwy|parkway|pkwy|way|close|mews|place|"
+    r"square|court|row|grove|gardens"
+)
+_STREET_STOPWORDS = (
+    r"of|the|a|an|to|in|on|for|and|or|by|with|at|is|are|was|were|be|from|"
+    r"onto|into|per|more|less|than|times|days|weeks|months|years|hours|"
+    r"minutes|seconds|items|people|points|percent|ways|steps|tips|best|new|old"
+)
+_STREET_RE = re.compile(
+    rf"""(?ix)
+    \b\d{{1,5}}[a-z]?(?:-\d{{1,5}})?                       # 10 / 221b / 12-14
+    \s+
+    (?:(?!(?:{_STREET_STOPWORDS})\b)[a-z][a-z'\-]*\.?\s+){{1,4}}  # downing / baker
+    (?:{_STREET_TYPES})\b\.?
+    """
+)
+
+
+class StreetAddressRecognizer(PatternRecognizer):
+    """A house number + street name + street type, in any case."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entity="EGIS_STREET_ADDRESS",
+            patterns=[
+                Pattern(
+                    name="street_line",
+                    regex=_STREET_RE.pattern,
+                    score=0.75,
+                )
+            ],
+            context=["address", "live", "lives", "street", "ship", "deliver", "mail", "home"],
+            supported_language="en",
+            name="EgisStreetAddressRecognizer",
+        )
+
+
+# ── Nationality stated as a field ──────────────────────────────────
+#
+# "Nationality: French", "citizenship - german", "a Spanish citizen". The
+# model's NORP label misses a nationality written as a form value (in any
+# case) because there is no sentence around it. Masks the nationality
+# word only, never the label.
+
+_DEMONYMS = (
+    "afghan albanian algerian american andorran angolan argentine argentinian "
+    "armenian australian austrian azerbaijani bahraini bangladeshi belarusian "
+    "belgian bolivian bosnian brazilian british bulgarian burmese cambodian "
+    "cameroonian canadian chilean chinese colombian congolese croatian cuban "
+    "cypriot czech danish dominican dutch ecuadorian egyptian emirati english "
+    "eritrean estonian ethiopian filipino finnish french georgian german "
+    "ghanaian greek guatemalan haitian honduran hungarian icelandic indian "
+    "indonesian iranian iraqi irish israeli italian ivorian jamaican japanese "
+    "jordanian kazakh kenyan korean kuwaiti kyrgyz lao latvian lebanese libyan "
+    "lithuanian luxembourgish macedonian malagasy malaysian maltese mexican "
+    "moldovan mongolian montenegrin moroccan mozambican namibian nepalese "
+    "nigerian nigerien norwegian omani pakistani palestinian panamanian "
+    "paraguayan persian peruvian polish portuguese qatari romanian russian "
+    "rwandan saudi scottish senegalese serbian singaporean slovak slovenian "
+    "somali south-african spanish sri-lankan sudanese swedish swiss syrian "
+    "taiwanese tajik tanzanian thai tunisian turkish turkmen ugandan ukrainian "
+    "uruguayan uzbek venezuelan vietnamese welsh yemeni zambian zimbabwean"
+).split()
+_DEMONYM_ALT = "|".join(sorted((d.replace("-", r"[\s\-]") for d in _DEMONYMS), key=len, reverse=True))
+_NATIONALITY_FIELD_RE = re.compile(
+    rf"""(?ix)
+    \b(?:nationality|citizenship|citizen\s+of|national\s+of)
+    \s*(?:is\s+|:|-|=)?\s*
+    (?P<value>{_DEMONYM_ALT})\b
+    """
+)
+_NATIONALITY_NOUN_RE = re.compile(
+    rf"""(?ix)
+    \b(?P<value>{_DEMONYM_ALT})
+    \s+(?:citizen|citizenship|national|passport\s+holder)\b
+    """
+)
+
+
+class NationalityFieldRecognizer(EntityRecognizer):
+    """A nationality given as a field value or "<X> citizen", any case."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entities=["EGIS_NATIONALITY"],
+            name="EgisNationalityFieldRecognizer",
+            supported_language="en",
+        )
+
+    def load(self) -> None:  # pragma: no cover - required no-op
+        return
+
+    def analyze(
+        self,
+        text: str,
+        entities: list[str],
+        nlp_artifacts: NlpArtifacts | None = None,
+    ) -> list[RecognizerResult]:
+        if "EGIS_NATIONALITY" not in entities:
+            return []
+        results: list[RecognizerResult] = []
+        seen: set[tuple[int, int]] = set()
+        for pattern in (_NATIONALITY_FIELD_RE, _NATIONALITY_NOUN_RE):
+            for match in pattern.finditer(text):
+                span = (match.start("value"), match.end("value"))
+                if span in seen:
+                    continue
+                seen.add(span)
+                results.append(
+                    RecognizerResult(
+                        entity_type="EGIS_NATIONALITY",
+                        start=span[0],
+                        end=span[1],
+                        score=0.85,
+                        analysis_explanation=AnalysisExplanation(
+                            recognizer="EgisNationalityFieldRecognizer",
+                            pattern_name="nationality_field",
+                            pattern=pattern.pattern,
+                            original_score=0.85,
+                            textual_explanation=(
+                                "A nationality stated as a field value or "
+                                "as '<nationality> citizen'."
+                            ),
+                        ),
+                        recognition_metadata={
+                            RecognizerResult.RECOGNIZER_NAME_KEY:
+                                "EgisNationalityFieldRecognizer",
+                        },
+                    )
+                )
+        return results
+
+
 # ── Registration helper ─────────────────────────────────────────────
 
 
@@ -1441,6 +1632,8 @@ def register_custom_recognizers(registry) -> None:  # type: ignore[no-untyped-de
         EgisIbanRecognizer(),
         EgisPhoneRecognizer(),
         EuNationalIdRecognizer(),
+        StreetAddressRecognizer(),
+        NationalityFieldRecognizer(),
     )
     # Arabic identifiers are added only when this round's detection tier
     # is enabled. Registering them unconditionally made the kill switch a

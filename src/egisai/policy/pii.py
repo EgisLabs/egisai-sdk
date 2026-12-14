@@ -51,6 +51,7 @@ from egisai.policy import (
     _pii_loader,
     _pii_scores,
     _pii_taxonomy,
+    _pii_truecase,
 )
 from egisai.policy._pii_helpers import (
     is_reserved_email_domain,
@@ -1161,6 +1162,12 @@ _DETECTOR_SPECIFICITY: dict[str, int] = {
     "PERSON": 3,
     "LOCATION": 3,
     "NRP": 3,
+    # Shape detectors for the same types: a street line or a stated
+    # nationality field is a stronger reading than the model's guess.
+    "EGIS_STREET_ADDRESS": 30,
+    "EGIS_NATIONALITY": 30,
+    # No checksum, so below the checksummed national IDs.
+    "EGIS_UK_NINO": 60,
     # Weak or generic patterns.
     "PHONE_NUMBER": 10,
     "US_BANK_NUMBER": 5,
@@ -1200,6 +1207,21 @@ def _sentence_around(text: str, index: int, *, window: int = 120) -> str:
 #: looking English keeps the corruption out while leaving every
 #: shape-based detector available in every language.
 _NER_ONLY_TYPES = frozenset({"person_name", "address", "nationality_or_religion"})
+
+#: The labels the named-entity model itself emits (Presidio's names for
+#: spaCy's PERSON / GPE+LOC+FAC / NORP). The model-specific sanity rules
+#: below — no digits in a name, no lowercase word inside cased text, no
+#: sentence-opening greeting — are about how *this model* misfires, so
+#: they apply to its output only. A pattern detector for the same type
+#: (a street line such as ``10 downing street``, a ``nationality:
+#: french`` field) has its own evidence and must not be thrown out by
+#: rules written for the model.
+_MODEL_ENTITY_LABELS = frozenset({"PERSON", "LOCATION", "NRP"})
+
+#: A short all-capitals word directly before a code or a colon is a field
+#: label (``NINO AB123456C``, ``SSN: …``, ``DOB 01/02/1980``), not a place
+#: or a nationality — the model reads ``NINO`` as a location.
+_FIELD_LABEL_RE = re.compile(r"\s*(?::|[A-Za-z]*\d)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1406,7 +1428,23 @@ def _collect_hits(
         # value containing a digit cannot be a person's name, and cannot
         # be a street address. It is applied before the language gate
         # because it is language-independent and cheaper.
-        if op_type in _NER_ONLY_TYPES and any(ch.isdigit() for ch in raw):
+        from_model = result.entity_type in _MODEL_ENTITY_LABELS
+        if from_model and op_type in _NER_ONLY_TYPES and any(ch.isdigit() for ch in raw):
+            continue
+
+        # An all-capitals acronym used as a field label ("UK NINO
+        # AB123456C", "SSN: …") is not a place or a nationality. Names are
+        # exempt — "Customer JACK SMITH" is a real all-caps name — and so
+        # is a known place ("LONDON SW1A 1AA", "NYC 10001").
+        if (
+            from_model
+            and op_type in ("address", "nationality_or_religion")
+            and 2 <= len(raw.strip()) <= 6
+            and raw.strip().isalpha()
+            and raw.strip().isupper()
+            and not _pii_truecase.is_known_place(raw.strip())
+            and _FIELD_LABEL_RE.match(text, result.end) is not None
+        ):
             continue
 
         # A person's name is capitalised in every language that has case.
@@ -1420,11 +1458,17 @@ def _collect_hits(
         # prompt ("jane doe sent the invoice") still gets its name
         # detected — the rule is about a lowercase token inside otherwise
         # cased text, not about lowercase text.
+        #
+        # Exception: a word ``_pii_truecase`` recognised as a name or place
+        # and capitalised for the model ("My name is jack"). That is the
+        # evidence this rule asks for, so the span stands.
         if (
-            op_type in _NER_ONLY_TYPES
+            from_model
+            and op_type in _NER_ONLY_TYPES
             and raw
             and raw == raw.lower()
             and any(ch.isupper() for ch in text)
+            and not _pii_truecase.was_truecased(text, result.start, result.end)
         ):
             continue
 
@@ -1438,7 +1482,7 @@ def _collect_hits(
         # sent…") is still the most common shape of a real name, and
         # rejecting it would be a detection hole far worse than the false
         # positive this closes.
-        if op_type in _NER_ONLY_TYPES and " " not in raw.strip():
+        if from_model and op_type in _NER_ONLY_TYPES and " " not in raw.strip():
             if raw.strip().lower() in _SENTENCE_OPENERS:
                 continue
             if _starts_sentence(text, result.start):
@@ -1460,7 +1504,7 @@ def _collect_hits(
         # detector (SSN, IBAN, card, the EU identifiers) keeps working in
         # every language, which is exactly the split that matters: shape
         # detection is language-independent, name detection is not.
-        if op_type in _NER_ONLY_TYPES:
+        if from_model and op_type in _NER_ONLY_TYPES:
             if non_english is None:
                 non_english = not _pii_scores.looks_english(text)
             if non_english:
@@ -1998,7 +2042,10 @@ _KEY_RE = re.compile(    r"(?:"
     # ``SG.<22 chars>.<43 chars>`` — the dot is part of the prefix, which
     # is why the bare ``sg`` alternative (kept for the legacy
     # ``sg_<hex>`` shape) did not match it.
-    r"(?:sk|pk|api|key|token|secret|bearer|ghp|gho|ghu|ghs|ghr|glpat|"
+    # ``sk``/``pk`` in any case: an upper-cased secret ("SK-…") is still
+    # the secret. The other prefixes stay exact-case on purpose —
+    # upper-case ``TOKEN_…`` / ``KEY_…`` are everyday env-var names.
+    r"(?:[sS][kK]|[pP][kK]|api|key|token|secret|bearer|ghp|gho|ghu|ghs|ghr|glpat|"
     r"SG\.|xox[bpsar]|eyJ|sl\.|hf|npm|pypi|do|gh|gl|shp|shpat|"
     r"sg|xoxb|xoxp|dt0|ntn|ops_|pat)"
     r"[\-_]?"
