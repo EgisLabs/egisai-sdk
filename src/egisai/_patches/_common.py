@@ -344,12 +344,87 @@ def _apply_server_mask(payload: Any, before: str, masked: str) -> list[str]:
     return [raw for raw, _ in pairs]
 
 
+#: Payload keys whose message containers ``mutate_prompt_text`` rewrites.
+_MASKABLE_KEYS = ("messages", "input", "contents")
+#: Deeper than any message shape the masker walks (≤ 4 levels); past it a
+#: value is shared by reference, which is safe because nothing writes there.
+_COPY_MAX_DEPTH = 32
+
+
+def _copy_containers(value: Any, depth: int = 0) -> Any:
+    """Copy the dict / list skeleton of ``value``; share everything else.
+
+    The masker only ever writes into dicts and lists (``m["content"] =``,
+    ``part["text"] =``, ``contents[i] =``), so copying exactly those makes
+    every write land on the copy. Strings, bytes and framework objects
+    are shared, so the copy is cheap (no text is duplicated) and can't
+    fail on an object that refuses ``deepcopy``.
+    """
+    if depth >= _COPY_MAX_DEPTH:
+        return value
+    if isinstance(value, dict):
+        return {k: _copy_containers(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_containers(v, depth + 1) for v in value]
+    return value
+
+
+def _detach_maskable(
+    payload: Any,
+    call_kwargs: dict[str, Any] | None,
+    forward_reads_payload: bool,
+) -> None:
+    """Point the outbound request at a private copy before masking it.
+
+    Masking used to rewrite the caller's own message objects in place. In
+    an agent loop those objects ARE the agent's history, so after one
+    sanitized call the history held ``[name-redacted]``-style placeholders
+    for good: every later call re-sent pre-masked text, the policy found
+    nothing to mask, and the run looked clean (all green) while the agent
+    and its tools worked on placeholders.
+
+    A key is detached only when the outbound request is guaranteed to
+    carry the copy, so masking can never miss what is actually sent:
+
+    * ``call_kwargs`` (the patch's own per-call ``**kwargs`` dict — never
+      the caller's) holds the very same object → rebind it to the copy;
+      the forward and any routing adapter read ``kwargs`` at call time;
+    * or the patch's forward reads the value back out of ``payload``
+      (``forward_reads_payload``).
+
+    Otherwise the key is left alone and is masked in place, exactly as
+    before — never forwarded unmasked.
+    """
+    if not isinstance(payload, dict):
+        return
+    for key in _MASKABLE_KEYS:
+        original = payload.get(key)
+        if not isinstance(original, (dict, list)):
+            continue  # strings are immutable: already written to ``payload``
+        rebind = call_kwargs is not None and call_kwargs.get(key) is original
+        if not (rebind or forward_reads_payload):
+            continue
+        copied = _copy_containers(original)
+        payload[key] = copied
+        if rebind:
+            call_kwargs[key] = copied  # type: ignore[index]
+
+
 def _apply_sanitization(
-    *, decision: PolicyDecision, payload: Any, ev: dict
+    *,
+    decision: PolicyDecision,
+    payload: Any,
+    ev: dict,
+    call_kwargs: dict[str, Any] | None = None,
+    forward_reads_payload: bool = False,
 ) -> bool:
     """Mask PII in ``payload`` and stamp the audit event with what we did.
 
-    Mutates the payload in place so the upstream framework serializes the
+    Masks a private copy of the outbound messages where the patch allows
+    it (``call_kwargs`` / ``forward_reads_payload``, see
+    :func:`_detach_maskable`), so the caller's own objects — the agent's
+    history — keep their original text; otherwise masks the payload in
+    place as before. Either way the upstream framework serializes the
     masked text. The audit event records the count and mask shape per
     kind, never the original value.
 
@@ -390,6 +465,7 @@ def _apply_sanitization(
     before_text = ev.get("_prompt_text_original") or extract_payload_text(payload)
     ev["prompt_preview_before"] = _safe_text_preview(before_text)
     turn_before = split_turn(payload)
+    _detach_maskable(payload, call_kwargs, forward_reads_payload)
 
     # 1) Deterministic pass — masks regex PII locally and fills the audit
     #    counts. Idempotent, so it's safe to also run when the control
@@ -1548,6 +1624,8 @@ def gate_call(
     extract_output_signals: ExtractOutputSignals | None = None,
     emit_tool_call_steps: bool = False,
     routing_adapter: Any = None,
+    call_kwargs: dict[str, Any] | None = None,
+    forward_reads_payload: bool = False,
     forward: Callable[[], Any],
 ) -> Any:
     """Run the gate around a single synchronous model call.
@@ -1616,6 +1694,8 @@ def gate_call(
                 extract_output_signals=extract_output_signals,
                 emit_tool_call_steps=emit_tool_call_steps,
                 routing_adapter=routing_adapter,
+                call_kwargs=call_kwargs,
+                forward_reads_payload=forward_reads_payload,
                 forward=forward,
             )
     finally:
@@ -1636,6 +1716,8 @@ def _gate_call_inner(
     emit_tool_call_steps: bool,
     forward: Callable[[], Any],
     routing_adapter: Any = None,
+    call_kwargs: dict[str, Any] | None = None,
+    forward_reads_payload: bool = False,
 ) -> Any:
     """Body of ``gate_call`` after identity has been resolved + pushed.
 
@@ -1690,7 +1772,11 @@ def _gate_call_inner(
 
         if decision.verdict == "sanitize":
             if not _apply_sanitization(
-                decision=decision, payload=payload, ev=ev
+                decision=decision,
+                payload=payload,
+                ev=ev,
+                call_kwargs=call_kwargs,
+                forward_reads_payload=forward_reads_payload,
             ):
                 block = _sanitize_unenforceable_block(decision)
                 _restamp_input_decision(ev, block)
@@ -1839,6 +1925,8 @@ async def async_gate_call(
     extract_output_signals: ExtractOutputSignals | None = None,
     emit_tool_call_steps: bool = False,
     routing_adapter: Any = None,
+    call_kwargs: dict[str, Any] | None = None,
+    forward_reads_payload: bool = False,
     forward: Callable[[], Any],
 ) -> Any:
     """Async sibling of ``gate_call`` — same semantics, awaits ``forward()``."""
@@ -1873,6 +1961,8 @@ async def async_gate_call(
                 extract_output_signals=extract_output_signals,
                 emit_tool_call_steps=emit_tool_call_steps,
                 routing_adapter=routing_adapter,
+                call_kwargs=call_kwargs,
+                forward_reads_payload=forward_reads_payload,
                 forward=forward,
             )
     finally:
@@ -1893,6 +1983,8 @@ async def _async_gate_call_inner(
     emit_tool_call_steps: bool,
     forward: Callable[[], Any],
     routing_adapter: Any = None,
+    call_kwargs: dict[str, Any] | None = None,
+    forward_reads_payload: bool = False,
 ) -> Any:
     """Body of ``async_gate_call`` after identity has been resolved + pushed."""
     ev = _build_input_event(
@@ -1964,7 +2056,11 @@ async def _async_gate_call_inner(
 
         if decision.verdict == "sanitize":
             if not _apply_sanitization(
-                decision=decision, payload=payload, ev=ev
+                decision=decision,
+                payload=payload,
+                ev=ev,
+                call_kwargs=call_kwargs,
+                forward_reads_payload=forward_reads_payload,
             ):
                 block = _sanitize_unenforceable_block(decision)
                 _restamp_input_decision(ev, block)

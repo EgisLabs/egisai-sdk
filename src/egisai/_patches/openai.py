@@ -1328,6 +1328,7 @@ def _wrap_create_chat(orig: Callable[..., Any], is_async: bool) -> Callable[...,
                     routing_adapter=_routing_adapter_chat(
                         kwargs, allow_cross=False
                     ),
+                    call_kwargs=kwargs,
                     forward=forward_async,
                 )
             return await async_gate_call(
@@ -1354,6 +1355,7 @@ def _wrap_create_chat(orig: Callable[..., Any], is_async: bool) -> Callable[...,
                 # parent model_call's output policy already gated
                 # each tool request before this step lands.
                 emit_tool_call_steps=True,
+                call_kwargs=kwargs,
                 forward=lambda: orig(self, *args, **kwargs),
             )
 
@@ -1410,6 +1412,7 @@ def _wrap_create_chat(orig: Callable[..., Any], is_async: bool) -> Callable[...,
                 routing_adapter=_routing_adapter_chat(
                     kwargs, allow_cross=False
                 ),
+                call_kwargs=kwargs,
                 forward=forward_sync,
             )
         return gate_call(
@@ -1426,6 +1429,7 @@ def _wrap_create_chat(orig: Callable[..., Any], is_async: bool) -> Callable[...,
             routing_adapter=_routing_adapter_chat(
                 kwargs, allow_cross=not raw_mode
             ),
+            call_kwargs=kwargs,
             forward=lambda: orig(self, *args, **kwargs),
         )
 
@@ -1490,6 +1494,8 @@ def _wrap_create_responses(orig: Callable[..., Any], is_async: bool) -> Callable
                 # ``{"name", "arguments"}`` list, so a single flag
                 # covers the two surfaces.
                 emit_tool_call_steps=True,
+                call_kwargs=kwargs,
+                forward_reads_payload=True,
                 forward=lambda: orig(
                     self,
                     *args,
@@ -1531,6 +1537,8 @@ def _wrap_create_responses(orig: Callable[..., Any], is_async: bool) -> Callable
             emit_tool_call_steps=True,
             # Same-provider only — see the async sibling above.
             routing_adapter=_routing_adapter_chat(kwargs, allow_cross=False),
+            call_kwargs=kwargs,
+            forward_reads_payload=True,
             forward=lambda: orig(
                 self,
                 *args,

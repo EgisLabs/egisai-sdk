@@ -135,6 +135,7 @@ def _make_call(orig: Any, model_id: str, kwargs: dict) -> Any:
         # Anthropic / Gemini patches so the dashboard timeline reads
         # consistently across all direct LLM providers.
         emit_tool_call_steps=True,
+        call_kwargs=kwargs,
         forward=lambda: orig(**kwargs),
     )
 
