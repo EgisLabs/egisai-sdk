@@ -498,11 +498,34 @@ class RemoteGovernor:
             "Content-Type": "application/json",
         }
 
+    def _long_text_timeout(self, req: DecisionRequest) -> float | None:
+        """A longer per-call timeout for a very long prompt, else ``None``.
+
+        The control plane analyzes a long text within a length-scaled
+        budget. With only the default timeout the SDK would
+        give up first, report an outage and re-govern locally a prompt the
+        control plane was about to clear. Never shorter than the configured
+        timeout; ``None`` (the client default) for every ordinary prompt.
+        """
+        try:
+            from egisai.policy import _pii_long_text
+
+            n_chars = len(req.text or "")
+            if not _pii_long_text.is_long(n_chars):
+                return None
+            return max(self._timeout_secs, _pii_long_text.client_wait_secs(n_chars))
+        except Exception:  # noqa: BLE001 — never break a call over a timeout hint
+            return None
+
     def _post_with_retry(self, poster: Any, req: DecisionRequest) -> httpx.Response:
         body = req.to_body()
+        timeout = self._long_text_timeout(req)
+        extra: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
         last: httpx.Response | None = None
         for attempt in range(_RETRY_429_MAX + 1):
-            last = poster(self._endpoint(), json=body, headers=self._auth_headers())
+            last = poster(
+                self._endpoint(), json=body, headers=self._auth_headers(), **extra
+            )
             if last.status_code != 429:
                 return last
             if attempt >= _RETRY_429_MAX:
@@ -515,10 +538,12 @@ class RemoteGovernor:
         self, client: httpx.AsyncClient, req: DecisionRequest
     ) -> httpx.Response:
         body = req.to_body()
+        timeout = self._long_text_timeout(req)
+        extra: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
         last: httpx.Response | None = None
         for attempt in range(_RETRY_429_MAX + 1):
             last = await client.post(
-                self._endpoint(), json=body, headers=self._auth_headers()
+                self._endpoint(), json=body, headers=self._auth_headers(), **extra
             )
             if last.status_code != 429:
                 return last

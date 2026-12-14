@@ -34,6 +34,28 @@ from egisai.policy.pii import PIIFinding, Sanitization
 _PII_TIMEOUT = httpx.Timeout(connect=2.0, read=10.0, write=5.0, pool=2.0)
 
 
+def _timeout_for(text: object) -> httpx.Timeout:
+    """``_PII_TIMEOUT``, with a longer read for a very long text.
+
+    The control plane splits a long text into parallel batches and gives
+    it a length-scaled budget (``_pii_long_text.remote_budget_secs``).
+    Waiting only the fixed 10 s here would give up first and fail the
+    call closed on a prompt the control plane was about to clear, so a
+    long text waits that budget plus a margin. Short texts are unchanged.
+    """
+    from egisai.policy import _pii_long_text
+
+    n_chars = len(text) if isinstance(text, str) else 0
+    if not _pii_long_text.is_long(n_chars):
+        return _PII_TIMEOUT
+    return httpx.Timeout(
+        connect=2.0,
+        read=_pii_long_text.client_wait_secs(n_chars),
+        write=15.0,
+        pool=2.0,
+    )
+
+
 class HttpRemotePIIEngine:
     """Drop-in :class:`egisai.policy.pii.RemotePIIEngine` over HTTP.
 
@@ -53,7 +75,9 @@ class HttpRemotePIIEngine:
         from egisai._backend import get_client
 
         resp = get_client().post(
-            f"{self._prefix}{path}", json=payload, timeout=_PII_TIMEOUT
+            f"{self._prefix}{path}",
+            json=payload,
+            timeout=_timeout_for(payload.get("text")),
         )
         resp.raise_for_status()
         data = resp.json()
