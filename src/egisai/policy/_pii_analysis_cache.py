@@ -113,6 +113,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -598,7 +599,19 @@ def _analyze_chunked(
         # ``pii.scan``'s fail-closed handler exactly as it does inline.
         per_chunk = list(pool.map(analyze_range, ranges))
 
-    collected: list[Span] = [span for chunk in per_chunk for span in chunk]
+    return merge_spans(span for chunk in per_chunk for span in chunk)
+
+
+def merge_spans(spans: Iterable[Span]) -> tuple[Span, ...]:
+    """Merge per-chunk spans (already in document offsets) into one list.
+
+    Sorted by position; where the same entity is seen by both sides of a
+    chunk overlap, the ranges are unioned and the stronger score kept —
+    which can only widen coverage (the fail-closed direction). Shared by
+    the in-process chunked pass above and the control plane's split
+    remote pass, so both merge identically.
+    """
+    collected: list[Span] = list(spans)
     collected.sort(key=lambda s: (s.start, s.end))
     merged: list[Span] = []
     for span in collected:

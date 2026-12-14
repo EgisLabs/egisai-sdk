@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.95.1] — 2026-12-13
+
+### Fixed
+
+- **Very long prompts no longer fail the PII check.** A remote PII pass
+  takes time proportional to the text's length, but every client waited
+  a fixed 10 s, so a very long prompt (a large document, or an agent
+  conversation re-sent on every turn) timed out and a `pii_scan` policy
+  blocked it as "PII check unavailable". The control plane now analyzes
+  long texts in parallel batches within a length-scaled budget, and the
+  SDK waits accordingly:
+  - The on-prem PII client waits the control plane's budget plus a
+    margin for texts over 32,000 characters.
+  - The `/v1/sdk/decision` call does the same for long prompts. It never
+    waits less than `EGISAI_DECISION_TIMEOUT_SECS`.
+
+  Ordinary prompts are unchanged: same requests, same 10 s / 5 s
+  timeouts. Results are unchanged too, and a failed or over-budget pass
+  still fails closed.
+
+  New optional settings: `EGISAI_PII_SPLIT_MIN_CHARS` (default 32000),
+  `EGISAI_PII_SPLIT_BATCH_CHARS` (default 32000) and
+  `EGISAI_PII_REMOTE_MAX_SECS` (default 90).
+
 ## [0.95.0] — 2026-12-13
 
 ### Added
