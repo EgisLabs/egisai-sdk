@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.95.3] — 2026-12-14
+
+### Fixed
+
+- **PII detection no longer depends on capitalisation.** A name typed in
+  lowercase inside a normal sentence (`My name is jack`, `email jack
+  smith`) was not masked, while `Jack` was. The name model now reads a
+  copy of the text where known lowercase first names, surnames and
+  places are capitalised. Offsets are unchanged and it is still one
+  model pass. First names that are also common words (`will`, `may`,
+  `jack`, `grace`) are only treated as names after a cue such as `my
+  name is`, `Mr`, `email` or `customer`, or when a known surname
+  follows. Ordinary lowercase words are still never masked as names.
+  Set `EGISAI_PII_TRUECASE=0` to turn this off.
+- **Street addresses in any case.** A street line (`10 downing street`,
+  `221B Baker Street`) is now detected as an address; before, only the
+  city was masked.
+- **Upper-case secret keys.** `SK-…` / `PK_…` keys are masked like
+  `sk-…`, on the warm path and in the regex-only fallback.
+- **Day-first birth dates.** `date of birth: 1 jan 1980`, `born on 12th
+  of April 1985` and `dob: apr. 12th, 1985` are detected in any case,
+  next to a birth-date keyword.
+- **Nationality fields.** `Nationality: French`, `citizenship - german`
+  and `a spanish citizen` are detected in any case. Only the nationality
+  is masked, not the label.
+- **UK National Insurance numbers.** `AB123456C` / `ab 12 34 56 c` is
+  detected as a national ID next to an NI keyword. Never-issued
+  prefixes are rejected.
+- **Field labels are no longer masked as places.** In `UK NINO
+  AB123456C`, `NINO` was masked as an address. A short all-capitals
+  label directly before a code or a colon is no longer an address or a
+  nationality. Known places (`LONDON`, `NYC`) still are.
+
 ## [0.95.2] — 2026-12-13
 
 ### Fixed
