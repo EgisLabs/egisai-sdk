@@ -130,6 +130,7 @@ def _wrap_generate(orig: Callable[..., Any], is_async: bool) -> Callable[..., An
                 # ``function_call`` part the model emitted becomes one
                 # ``tool_call`` step on the Run.
                 emit_tool_call_steps=True,
+                forward_reads_payload=True,
                 forward=lambda: orig(self, payload["contents"], *args, **kwargs),
             )
 
@@ -156,6 +157,7 @@ def _wrap_generate(orig: Callable[..., Any], is_async: bool) -> Callable[..., An
             extract_usage=_extract_gemini_usage,
             extract_output_signals=extract_google,
             emit_tool_call_steps=True,
+            forward_reads_payload=True,
             forward=lambda: orig(self, payload["contents"], *args, **kwargs),
         )
 

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.95.2] — 2026-12-13
+
+### Fixed
+
+- **A PII sanitize no longer rewrites the agent's own conversation.**
+  Masking used to edit the caller's message objects in place. In an
+  agent loop those objects are the agent's history, so after the first
+  sanitized call the history kept placeholders such as `[name-redacted]`
+  for good. Every later call re-sent text that was already masked: the
+  policy found nothing to mask and the step was recorded as a plain
+  allow, and the agent's tools received placeholders instead of real
+  values.
+
+  The SDK now masks a private copy of the outgoing messages and sends
+  that copy to the model. What the model receives is unchanged: PII is
+  still masked before it leaves the process. The caller's messages keep
+  their original text, so each step that re-sends personal data is
+  sanitized again and shown as such (scoped as earlier data when it was
+  only re-sent). Covers OpenAI Chat Completions and Responses,
+  Anthropic, Google GenAI, Google Generative AI and Bedrock Converse,
+  sync and async. Only the message containers are copied, and only on a
+  sanitize verdict, so other calls cost nothing extra.
+
 ## [0.95.1] — 2026-12-13
 
 ### Fixed

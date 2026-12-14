@@ -207,6 +207,8 @@ def _wrap_sync(orig: Callable[..., Any], stream: bool) -> Callable[..., Any]:
             # collapses tools, that one doesn't".
             emit_tool_call_steps=True,
             routing_adapter=_routing_adapter(kwargs),
+            call_kwargs=kwargs,
+            forward_reads_payload=True,
             forward=lambda: orig(
                 self,
                 *args,
@@ -249,6 +251,8 @@ def _wrap_async(orig: Callable[..., Any], stream: bool) -> Callable[..., Any]:
             extract_output_signals=extract_google,
             emit_tool_call_steps=True,
             routing_adapter=_routing_adapter(kwargs),
+            call_kwargs=kwargs,
+            forward_reads_payload=True,
             forward=lambda: orig(
                 self,
                 *args,

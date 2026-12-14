@@ -210,6 +210,7 @@ def _wrap_messages_create(orig: Callable[..., Any], is_async: bool) -> Callable[
                 # happened ahead of observation).
                 emit_tool_call_steps=True,
                 routing_adapter=_routing_adapter_messages(kwargs),
+                call_kwargs=kwargs,
                 forward=lambda: orig(self, *args, **kwargs),
             )
 
@@ -233,6 +234,7 @@ def _wrap_messages_create(orig: Callable[..., Any], is_async: bool) -> Callable[
             extract_output_signals=extract_anthropic,
             emit_tool_call_steps=True,
             routing_adapter=_routing_adapter_messages(kwargs),
+            call_kwargs=kwargs,
             forward=lambda: orig(self, *args, **kwargs),
         )
 
