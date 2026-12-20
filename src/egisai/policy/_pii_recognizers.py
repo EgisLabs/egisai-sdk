@@ -46,7 +46,7 @@ from presidio_analyzer import (
 )
 from presidio_analyzer.nlp_engine import NlpArtifacts
 
-from egisai.policy import _pii_eu
+from egisai.policy import _key_shapes, _pii_eu
 from egisai.policy._pii_helpers import (
     is_reserved_email_domain,  # noqa: F401 — re-exported for callers
     is_valid_egypt_nid,
@@ -148,6 +148,8 @@ class ApiKeyRecognizer(EntityRecognizer):
             entropy = shannon_entropy(raw)
             if entropy < 3.5:
                 continue
+            if _key_shapes.is_benign(raw, text, match.start()):
+                continue
             confidence = min(1.0, 0.75 + (entropy - 3.5) * 0.1)
             confidence += _context_boost(text, match.start(), match.end())
             seen_spans.add((match.start(), match.end()))
@@ -189,6 +191,8 @@ class ApiKeyRecognizer(EntityRecognizer):
             raw = match.group()
             entropy = shannon_entropy(raw)
             if entropy < 4.5 or len(raw) < 32:
+                continue
+            if _key_shapes.is_benign(raw, text, match.start()):
                 continue
             context_bonus = _context_boost(text, match.start(), match.end())
             # Generic blobs without nearby credential context are

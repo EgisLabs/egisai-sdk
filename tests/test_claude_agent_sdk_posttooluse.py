@@ -939,7 +939,7 @@ def test_deny_output_regex_fires_on_tool_result(
         ResultMessage(),
     ]
     mod.__tool_responses__["tu_key"] = (
-        "API_KEY=sk-abcdefghijklmnopqrstuvwxyz"
+        "API_KEY=sk-" + "abcdefghijklmnopqrstuvwxyz"
     )
 
     async def run() -> None:

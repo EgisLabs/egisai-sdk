@@ -124,7 +124,7 @@ def test_gcp_key_file_gives_up_only_the_client_email(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
     """The same file holds a private key. It must stay in the file."""
-    secret = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----\n"
+    secret = "-----BEGIN " + "PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END " + "PRIVATE KEY-----\n"
     key_file = tmp_path / "sa.json"
     key_file.write_text(
         json.dumps(

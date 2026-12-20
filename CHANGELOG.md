@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.96.0] — 2026-12-19
+
+### Changed
+
+- **Long agent sessions scan only what is new.** An agent resends its
+  whole transcript every turn, so the prompt-injection scan re-read turns
+  1..N-1 on turn N. Once a transcript has been scanned clean, the next
+  turn scans only the new content plus the previous turn and an overlap
+  window. The window is widened from the pattern table so a match split
+  across the boundary is still found. Any hit in the window is confirmed
+  by a full scan. A cache miss means a full scan, never a skip: after a
+  restart, on another instance, after a TTL or eviction, after an edited
+  history, or after any change to the workspace's policy set or the SDK
+  version. The cache is per workspace and per policy set, process-local,
+  bounded, and holds only lengths and digests. On a 20-turn,
+  300k-token coding session, steady-state policy time drops from about
+  8.5 s to about 3 s per turn with identical verdicts.
+- **PII analysis is reused per entity type.** A pass scoped to an
+  explicit entity list (the regex-only sanitize pass) was keyed by the
+  whole list. So when a session's sanitize step met a new PII type, the
+  whole transcript was analyzed again for every type. Each chunk now
+  remembers its spans per entity type and detector tier, and a request
+  analyzes only the types it is missing. Results are identical to a fresh
+  pass. The only difference is the order of spans tied on score, start
+  and length, which Presidio leaves to per-process hash order; the entity
+  type now breaks that tie. Any doubt falls back to the original single
+  pass: an unexpected entity in a result, active custom patterns, or an
+  empty entity list. The NER pass was already shared across type sets
+  and is unchanged. In the 300k-token session, the two turns that met a
+  new type drop from 7.4 s and 9.1 s to 3.5 s and 3.8 s.
+- **Judge verdict cache.** The SDK and the server now share one
+  definition of "the same judge question": content hash, judge model,
+  SDK build, intents, threshold and semantic patterns. The server's key
+  used to leave the patterns out, so a pattern edit could be answered
+  from a verdict made under the old patterns. The default verdict
+  lifetime is now 30 minutes (`EGISAI_JUDGE_VERDICT_TTL_SECS`); an
+  explicitly configured TTL is kept as set. Failed or fail-open answers
+  are still never cached.
+
+### Fixed
+
+- **`tokenizers` capped below 1.0.** tokenizers 1.0.0 (2026-12-15)
+  removed `Tokenizer.encode`, `encode_batch`, `token_to_id`,
+  `no_truncation` and `no_padding`. Both callers catch the error, so a
+  fresh install would degrade silently: the Ettin NER engine falls back
+  to spaCy and the MiniLM gate sends every evaluation to the LLM judge.
+  The dependency is now `tokenizers>=0.15.0,<1.0` (runtime, `fast-ner`
+  and `dev`), and a test fails if any method the SDK calls is missing.
+- **API-key false positives in code.** The `api_key` PII type, its regex
+  fallback and `detect_secrets` no longer fire on snake_case, kebab-case
+  and camelCase identifiers (`token_refresh_handler_…`, `pk_user_id_…`),
+  Subresource-Integrity hashes, inline `data:…;base64,` files,
+  placeholders (`sk-your-api-key-here`, `sk_live_xxxx…`, repeated or
+  periodic bodies) or vendor-published sample keys (AWS `…EXAMPLE`,
+  Stripe docs keys, the jwt.io token). Real provider keys are still
+  caught, including stand-ins spelled `FAKE`/`PLACEHOLDER`, which test
+  corpora use for real secrets.
+
+### Kill switch
+
+- `EGISAI_INCREMENTAL_SCAN=0` (default on) restores 0.95.3 behaviour
+  exactly for all of the above. `EGISAI_POLICY_SNAPSHOT=0` turns it off
+  too.
+
 ## [0.95.3] — 2026-12-14
 
 ### Fixed

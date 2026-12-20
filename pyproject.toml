@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "egisai"
-version = "0.95.3"
+version = "0.96.0"
 description = "Native runtime governance SDK for AI agents — import egisai; egisai.init() and you're protected."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -120,7 +120,13 @@ dependencies = [
   # gate simply never loads and every evaluation stays on the LLM
   # judge. No auto-download of model weights on ``init()``.
   "onnxruntime>=1.17.0",
-  "tokenizers>=0.15.0",
+  # Capped below 1.0: tokenizers 1.0.0 (2026-12) removed
+  # ``Tokenizer.encode`` / ``encode_batch`` / ``token_to_id`` /
+  # ``no_truncation`` / ``no_padding``, which the Ettin NER engine and
+  # the MiniLM gate call. Both would degrade silently (NER falls back to
+  # spaCy, the gate to the LLM judge). Lift the cap only together with a
+  # migration to the 1.x API.
+  "tokenizers>=0.15.0,<1.0",
 ]
 
 [project.optional-dependencies]
@@ -141,7 +147,7 @@ google-legacy = ["google-generativeai>=0.8.0"]
 # now default runtime deps (MiniLM semantic gate); this extra stays
 # as an alias so existing ``pip install egisai[fast-ner]`` lines
 # keep resolving.
-fast-ner = ["onnxruntime>=1.17.0", "tokenizers>=0.15.0"]
+fast-ner = ["onnxruntime>=1.17.0", "tokenizers>=0.15.0,<1.0"]
 all = [
   "openai>=1.40.0",
   "anthropic>=0.40.0",
@@ -162,7 +168,7 @@ dev = [
   # engine's logic (mock-session unit tests always run; real-model
   # integration tests skip themselves when the weights are absent).
   "onnxruntime>=1.17.0",
-  "tokenizers>=0.15.0",
+  "tokenizers>=0.15.0,<1.0",
   # Build / release tooling
   "build>=1.2.0",
   "twine>=5.1.0",

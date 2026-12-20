@@ -19,7 +19,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from egisai.policy import _block_memo, _pii_custom, _processing, _snapshot, fastpath, injection
+from egisai.policy import (
+    _block_memo,
+    _key_shapes,
+    _pii_custom,
+    _processing,
+    _session_scan,
+    _snapshot,
+    fastpath,
+    injection,
+)
 from egisai.policy import files as file_scanner
 from egisai.policy import pii as pii_scanner
 from egisai.policy._regex_safe import (
@@ -840,7 +849,49 @@ def _covers_surface(rule: PolicyRule, surfaces: tuple[str, ...]) -> bool:
     return any(s in rule.applies_to for s in surfaces)
 
 
+#: The workspace and policy-set identity of the request-side evaluation in
+#: progress, for incremental transcript scanning (``_session_scan``).
+#: ``None`` outside ``evaluate_policies`` — a direct matcher call scans in
+#: full, exactly as before.
+_incremental_scope: contextvars.ContextVar[tuple[str, str] | None] = (
+    contextvars.ContextVar("egisai_incremental_scope", default=None)
+)
+
+
 def evaluate_policies(
+    policies: list[PolicyRule],
+    context: PolicyContext,
+    semantic_blocker: SemanticBlocker | None = None,
+    *,
+    surfaces: tuple[str, ...] = ("model",),
+    injection_blocker: InjectionBlocker | None = None,
+) -> PolicyDecision:
+    """Evaluate input-side policies. See ``_evaluate_policies``.
+
+    With ``EGISAI_INCREMENTAL_SCAN`` on (the default), the request side
+    of a long transcript scans only what is new since its last clean
+    verdict, keyed to this workspace and this exact policy set (see
+    ``egisai.policy._session_scan``). Off, this is a plain call.
+    """
+    token = None
+    if _session_scan.enabled():
+        token = _incremental_scope.set(
+            (context.tenant or "", _session_scan.policy_set_fingerprint(policies))
+        )
+    try:
+        return _evaluate_policies(
+            policies,
+            context,
+            semantic_blocker,
+            surfaces=surfaces,
+            injection_blocker=injection_blocker,
+        )
+    finally:
+        if token is not None:
+            _incremental_scope.reset(token)
+
+
+def _evaluate_policies(
     policies: list[PolicyRule],
     context: PolicyContext,
     semantic_blocker: SemanticBlocker | None = None,
@@ -1554,6 +1605,7 @@ def _dispatch_one_input_policy(
             policy,
             text=context.prompt_text,
             reason_code="injection_detected",
+            incremental=True,
         )
 
     if policy.type == "semantic_guard":
@@ -3248,8 +3300,15 @@ def _secret_shape_hit(text: str) -> str | None:
     if not text:
         return None
     for name, rx in _secret_compiled():
-        if rx.search(text):
-            return name
+        if not _key_shapes.enabled():
+            if rx.search(text):
+                return name
+            continue
+        # A published sample, a placeholder or an identifier is not a
+        # credential (``_key_shapes``); keep looking past it.
+        for m in rx.finditer(text):
+            if not _key_shapes.is_benign(m.group(0), text, m.start()):
+                return name
     # Re-encoded: decode a bounded number of base64 runs and re-scan.
     decoded_budget = 8
     for m in _BASE64_RUN.finditer(text):
@@ -3421,6 +3480,7 @@ def _injection_scan_match(
     *,
     text: str,
     reason_code: str,
+    incremental: bool = False,
 ) -> MatchedPolicyRecord | None:
     """Score ``text`` for prompt-injection shapes and apply the action.
 
@@ -3481,7 +3541,9 @@ def _injection_scan_match(
     if cached is False:
         return None
     if cached is None:
-        result = injection.scan(text, classes=wanted)
+        result = _injection_scan(
+            policy, text, wanted, threshold, incremental=incremental
+        )
         hit = result.score >= threshold and bool(result.findings)
         _block_memo.put_bool_result(scope, text, hit)
         if not hit:
@@ -3508,6 +3570,42 @@ def _injection_scan_match(
         reason_code=reason_code,
         message=str(config.get("message") or "").strip() or default_message,
     )
+
+
+def _injection_scan(
+    policy: PolicyRule,
+    text: str,
+    wanted: tuple[str, ...] | None,
+    threshold: float,
+    *,
+    incremental: bool,
+) -> injection.InjectionResult:
+    """``injection.scan``, over only the new part of a transcript when the
+    request-side session cache can prove the rest was already scanned
+    clean under this exact workspace, policy set, rule and SDK build."""
+    if incremental:
+        session = _incremental_scope.get()
+        if session is not None:
+            tenant, policy_set = session
+            scope = "|".join((
+                "inject",
+                tenant,
+                policy_set,
+                str(policy.id or policy.name),
+                str(policy.version),
+                str(threshold),
+                "|".join(wanted) if wanted else "*",
+                injection.detector_build(),
+            ))
+            return _session_scan.scan_incremental(
+                text,
+                scope=scope,
+                full_scan=lambda t: injection.scan(t, classes=wanted),
+                is_clean=lambda r: not r.findings and not r.suppressed,
+                carried_count=injection.carried_state,
+                widen=injection.window_start,
+            )
+    return injection.scan(text, classes=wanted)
 
 
 def _estimate_tokens(text: str) -> int:

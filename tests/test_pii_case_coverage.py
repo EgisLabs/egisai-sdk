@@ -271,7 +271,7 @@ class TestKeysAnyCase:
     @pytest.mark.parametrize(
         "text",
         [
-            "api key sk-abcdefghijklmnopqrstuvwx1234",
+            "api key sk-" + "abcdefghijklmnopqrstuvwx1234",
             "api key SK-ABCDEFGHIJKLMNOPQRSTUVWX1234",
             "api key Sk-AbCdEfGhIjKlMnOpQrStUvWx1234",
             "PK_LIVE_ABCDEFGHIJKLMNOPQRSTUV123456",
@@ -318,7 +318,7 @@ _CASE_MATRIX: list[tuple[str, str]] = [
     ("SSN 123-45-6789", "ssn"),
     ("Card 4111 1111 1111 1111", "credit_card"),
     ("He lives at 10 Downing Street.", "address"),
-    ("api key sk-AbCdEfGhIjKlMnOpQrStUvWx1234", "api_key"),
+    ("api key sk-" + "AbCdEfGhIjKlMnOpQrStUvWx1234", "api_key"),
     ("Date of birth: 1 Jan 1980", "date_of_birth"),
     ("Nationality: French", "nationality_or_religion"),
     ("Spanish NIF X1234567L", "national_id"),

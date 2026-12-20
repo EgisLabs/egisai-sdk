@@ -46,6 +46,7 @@ def _clean_caches(monkeypatch):
     for var in (
         "EGISAI_POLICY_SNAPSHOT",
         "EGISAI_INCREMENTAL_PHASE1",
+        "EGISAI_INCREMENTAL_SCAN",
         "EGISAI_SINGLEFLIGHT",
         "EGISAI_PHASE1_EARLY_EXIT",
         "EGISAI_FAST_GOVERNANCE",

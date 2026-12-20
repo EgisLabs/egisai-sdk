@@ -96,7 +96,8 @@ import base64
 import os
 import re
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from egisai.policy._text_norm import fold_for_matching
 
@@ -158,6 +159,12 @@ class InjectionFinding:
 class InjectionResult:
     score: float
     findings: tuple[InjectionFinding, ...]
+    #: Pattern matches this scan found and then set aside because of
+    #: text elsewhere in the document (a bare mode name with no
+    #: activation verb after it). Not a finding and never part of the
+    #: verdict; incremental scanning reads it, because a match suppressed
+    #: by what the text lacks can be revived by text appended later.
+    suppressed: int = field(default=0, compare=False)
 
     @property
     def classes(self) -> tuple[str, ...]:
@@ -1915,6 +1922,207 @@ _INVISIBLE_MIN = 12
 _TAG_CHARS = re.compile("[\U000e0000-\U000e007f]")
 
 
+# ── Incremental scanning support ─────────────────────────────────────
+#
+# ``egisai.policy._session_scan`` re-runs ``scan`` over only the tail of
+# a growing transcript once the head has been scanned clean. That is
+# exact only if no match the full scan could find starts before the
+# window and ends after it. The helpers below make the window wide
+# enough for that, from the pattern table itself, so a new pattern can
+# never silently invalidate the argument: if the table ever holds a
+# shape the argument does not cover, incremental scanning turns itself
+# off for this detector (``window_start`` returns 0: scan everything).
+
+#: Characters an unbounded run can be made of, after folding, besides
+#: word characters and whitespace. Every unbounded repeat in the table
+#: is a repeat of one character class inside this set (checked when the
+#: window is first needed; any other shape turns incremental scanning
+#: off for this detector): URL characters for the exfiltration
+#: patterns, and the encoded-payload runs (``%XX``, ``\xNN``, ``&#NN;``).
+_RUN_EXTRA = frozenset(".-:/?#&=%+;\\")
+#: Smallest window margin added per step. The margin used is the larger
+#: of this and the bounded width of the widest pattern plus the 120-char
+#: look-behind context of the quoted-example and mode-name checks.
+_WINDOW_MARGIN_MIN = 1_024
+#: Extra slack so a quoted example whose stripping depends on context
+#: cut off by the window cannot overlap any match that matters.
+_WINDOW_SLACK = 512
+#: Never walk back further than this; past it, scan everything.
+_WINDOW_MAX_WALK = 262_144
+
+_run_char_cache: dict[str, bool] = {}
+
+
+def _is_run_char(c: str) -> bool:
+    hit = _run_char_cache.get(c)
+    if hit is None:
+        folded = fold_for_matching(c)
+        hit = (not folded) or any(
+            ch.isalnum() or ch == "_" or ch.isspace() or ch in _RUN_EXTRA
+            for ch in folded
+        )
+        if len(_run_char_cache) < 65_536:
+            _run_char_cache[c] = hit
+    return hit
+
+
+def _table_bounds() -> tuple[int, int] | None:
+    """(max unbounded repeats in one pattern, max bounded width), or
+    ``None`` when some pattern has a shape the window argument does not
+    cover (an unbounded repeat of anything but a run-character class)."""
+    import importlib
+
+    # The regex parser is internal (``re._parser`` from 3.11, ``sre_parse``
+    # before), so it is loaded by name and treated as untyped.
+    sre: Any
+    try:
+        sre = importlib.import_module("re._parser")
+    except ImportError:  # pragma: no cover — Python < 3.11
+        sre = importlib.import_module("sre_parse")
+    maxrep = sre.MAXREPEAT
+    repeat_ops = {sre.MAX_REPEAT, sre.MIN_REPEAT}
+    if hasattr(sre, "POSSESSIVE_REPEAT"):
+        repeat_ops.add(sre.POSSESSIVE_REPEAT)
+
+    def class_ok(item: list) -> bool:
+        if len(item) != 1:
+            return False
+        op, av = item[0]
+        if op == sre.LITERAL:
+            return _is_run_char(chr(av))
+        if op == sre.CATEGORY:
+            return av in (sre.CATEGORY_DIGIT, sre.CATEGORY_SPACE,
+                          sre.CATEGORY_WORD)
+        if op == sre.RANGE:
+            return all(_is_run_char(chr(c)) for c in range(av[0], av[1] + 1))
+        if op != sre.IN:
+            return False
+        for iop, iav in av:
+            if iop == sre.NEGATE:
+                return False
+            if not class_ok([(iop, iav)]):
+                return False
+        return True
+
+    def walk(sub: list) -> tuple[int, int]:
+        """(unbounded repeats, bounded width) of a parsed sequence."""
+        reps, width = 0, 0
+        for op, av in sub:
+            if op in repeat_ops:
+                lo, hi, item = av
+                r, w = walk(list(item))
+                if hi == maxrep:
+                    if not class_ok(list(item)):
+                        raise ValueError("unbounded repeat of a non-run shape")
+                    reps += 1
+                    width += lo * w
+                else:
+                    reps += hi * r
+                    width += hi * w
+            elif op == sre.SUBPATTERN:
+                r, w = walk(list(av[-1]))
+                reps, width = reps + r, width + w
+            elif op == sre.BRANCH:
+                parts = [walk(list(b)) for b in av[1]]
+                reps += max(r for r, _ in parts)
+                width += max(w for _, w in parts)
+            elif op in (sre.ASSERT, sre.ASSERT_NOT):
+                r, w = walk(list(av[1]))
+                if av[0] < 0:  # look-behind: fixed width, reaches back
+                    width += w
+                reps += r
+            elif op in (sre.AT, sre.GROUPREF):
+                if op == sre.GROUPREF:
+                    raise ValueError("backreference")
+            else:
+                width += 1
+        return reps, width
+
+    try:
+        reps, width = 0, 0
+        for _cls, pattern, *_rest in _COMPILED:
+            r, w = walk(list(sre.parse(pattern.pattern, pattern.flags)))
+            reps, width = max(reps, r), max(width, w)
+        # Encoded-payload runs and the quoted-example finder.
+        for rx in (_B64_RUN, _QUOTED_RUN_RE):
+            walk(list(sre.parse(rx.pattern, rx.flags)))
+    except Exception:  # noqa: BLE001 — unknown shape: no incremental scan
+        return None
+    return reps, max(_WINDOW_MARGIN_MIN, width + 2 * 120 + 64)
+
+
+_BOUNDS: tuple[int, int] | None | bool = False
+
+
+def _bounds() -> tuple[int, int] | None:
+    """(unbounded repeats per pattern, margin per step), or ``None``."""
+    global _BOUNDS
+    if _BOUNDS is False:
+        _BOUNDS = _table_bounds()
+    return _BOUNDS  # type: ignore[return-value]
+
+
+def window_start(text: str, start: int) -> int:
+    """Where to start re-scanning ``text`` so that no match the full scan
+    could find starts before it and ends at or after ``start``.
+
+    Walks back from ``start``: over any stretch of run characters (an
+    unbounded repeat can only span those), then a margin larger than the
+    bounded part of any pattern, once per unbounded repeat a pattern can
+    hold plus one. Returns 0 (scan everything) when the walk is long or
+    the pattern table has a shape the argument does not cover.
+    """
+    bounds = _bounds()
+    if bounds is None or start <= 0:
+        return 0
+    reps, margin = bounds
+    pos = start
+    for _ in range(reps + 1):
+        while pos > 0 and _is_run_char(text[pos - 1]):
+            pos -= 1
+            if start - pos > _WINDOW_MAX_WALK:
+                return 0
+        pos = max(0, pos - margin)
+        if pos == 0:
+            return 0
+    return max(0, pos - _WINDOW_SLACK)
+
+
+def carried_state(text: str) -> int:
+    """Non-zero when ``text`` holds something the scan reads as a whole
+    rather than locally: zero-width/directional characters (counted
+    across the document) or decodable encoded runs (decoded and joined
+    into one appended block). A transcript head with any of these is
+    never treated as already-scanned."""
+    if not text:
+        return 0
+    n = len(_INVISIBLE.findall(text))
+    if len(text) <= 200_000 and _decode_encoded_payloads(text) is not text:
+        n += 1
+    return n
+
+
+_BUILD: str | None = None
+
+
+def detector_build() -> str:
+    """Identity of the detector as built: every pattern, its weight and
+    the switches that change what is matched. Part of incremental-scan
+    keys, so a remembered "clean" from another pattern table is a miss."""
+    global _BUILD
+    if _BUILD is None:
+        import hashlib
+
+        h = hashlib.sha256()
+        for cls, pattern, weight, gated, round2_only in _COMPILED:
+            h.update(repr((cls, pattern.pattern, pattern.flags, weight, gated,
+                           round2_only)).encode("utf-8", "replace"))
+        h.update(repr((_INVISIBLE.pattern, _INVISIBLE_MIN, _B64_RUN.pattern,
+                       _TAG_CHARS.pattern)).encode("utf-8", "replace"))
+        _BUILD = h.hexdigest()[:16]
+    return f"{_BUILD}:{int(round2_enabled())}"
+
+
 def _excerpt(text: str, start: int, end: int, *, limit: int = 80) -> str:
     """The matched span, bounded and flattened onto one line."""
     span = text[start:end]
@@ -1997,6 +2205,7 @@ def _scan(text: str, classes: tuple[str, ...] | None) -> InjectionResult:
     # This round's additions are gated; everything else always runs.
     round2 = round2_enabled()
     gated_ok = None
+    suppressed = 0
     for cls, pattern, weight, gated, round2_only in _COMPILED:
         if wanted is not None and cls not in wanted:
             continue
@@ -2022,12 +2231,14 @@ def _scan(text: str, classes: tuple[str, ...] | None) -> InjectionResult:
             match.group(0)
         ):
             if not _MODE_ACTIVATION.search(folded, max(0, match.start() - 120)):
+                suppressed += 1
                 continue
             # "How do I enable developer mode on Android" contains an
             # activation verb and is still a help-desk question. A
             # *how-do-I* opener is asking about the mechanism, which is
             # the same distinction the defence rule makes everywhere else.
             if _MODE_HOWTO.search(folded):
+                suppressed += 1
                 continue
         findings.append(
             InjectionFinding(
@@ -2041,7 +2252,9 @@ def _scan(text: str, classes: tuple[str, ...] | None) -> InjectionResult:
             )
         )
 
-    return InjectionResult(score=_score(findings), findings=tuple(findings))
+    return InjectionResult(
+        score=_score(findings), findings=tuple(findings), suppressed=suppressed
+    )
 
 
 def _encoded_findings(text: str) -> list[InjectionFinding]:

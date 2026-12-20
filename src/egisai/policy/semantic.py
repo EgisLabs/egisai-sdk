@@ -249,6 +249,13 @@ class SemanticBlocker:
                 _DEFAULT_JUDGE_RETRY_AFTER_MAX_SECS,
                 lo=0.1,
             )
+        # Only the built-in default is lengthened by the session verdict
+        # cache (``_judge_verdicts.ttl_secs``); a TTL the caller or the
+        # environment set explicitly is kept as given.
+        self._judge_cache_ttl_default = (
+            judge_cache_ttl_secs is None
+            and not (os.environ.get("EGISAI_JUDGE_CACHE_TTL_SECS") or "").strip()
+        )
         if judge_cache_ttl_secs is None:
             judge_cache_ttl_secs = _env_float(
                 "EGISAI_JUDGE_CACHE_TTL_SECS",
@@ -605,6 +612,19 @@ class SemanticBlocker:
                 }
         except Exception:  # noqa: BLE001
             LOGGER.debug("cache-key normalization failed", exc_info=True)
+        from egisai.policy import _judge_verdicts
+
+        if _judge_verdicts.enabled():
+            # The shared definition (also the server's): adds the judge
+            # endpoint and the SDK build to the key.
+            return _judge_verdicts.key(
+                prompt_text=str(keyed.get("prompt_text") or ""),
+                intents=list(keyed.get("intents") or []),
+                threshold=keyed.get("threshold"),
+                model=self._base_url,
+                semantic_patterns=keyed.get("semantic_patterns"),
+                semantic_pattern_groups=keyed.get("semantic_pattern_groups"),
+            )
         return hashlib.sha256(
             json.dumps(keyed, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
@@ -633,11 +653,18 @@ class SemanticBlocker:
         """Memoize a genuine judge verdict."""
         if self._judge_cache_ttl_secs <= 0:
             return
+        from egisai.policy import _judge_verdicts
+
+        ttl = (
+            _judge_verdicts.ttl_secs(self._judge_cache_ttl_secs)
+            if self._judge_cache_ttl_default
+            else self._judge_cache_ttl_secs
+        )
         with self._cache_lock:
             if len(self._cache) >= _JUDGE_CACHE_MAX:
                 self._cache.clear()
             self._cache[key] = (
-                time.monotonic() + self._judge_cache_ttl_secs,
+                time.monotonic() + ttl,
                 verdict,
             )
 

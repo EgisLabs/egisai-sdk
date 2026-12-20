@@ -272,14 +272,29 @@ class TestSecretShapeDetector:
         )
 
     def test_openai_key_shape_blocks_when_opted_in(self) -> None:
-        key = "sk-proj-" + "A1b2C3d4" * 4
+        key = "sk-proj-" + "Qm7vT2xLp9KdR4wZ8nBc3HjF6sYgA1eU"
         assert self._out(key, {"detect_secrets": True}).verdict == "block"
 
     def test_aws_access_key_blocks(self) -> None:
-        assert self._out("AKIAIOSFODNN7EXAMPLE", {"detect_secrets": True}).verdict == "block"
+        assert self._out("AKIA" + "Q3EGUJ7XKZ2PLM4N", {"detect_secrets": True}).verdict == "block"
+
+    def test_published_samples_and_repeats_are_not_keys(self, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        # AWS's documentation key and a key-shaped repeat of one short
+        # block are not credentials (EGISAI_INCREMENTAL_SCAN, default on);
+        # with the switch off the old behavior (block) is back.
+        samples = ["AKIA" + "IOSFODNN7EXAMPLE", "sk-proj-" + "A1b2C3d4" * 4]
+        for text in samples:
+            assert self._out(text, {"detect_secrets": True}).verdict == "allow", text
+        monkeypatch.setenv("EGISAI_INCREMENTAL_SCAN", "0")
+        for text in samples:
+            assert self._out(text, {"detect_secrets": True}).verdict == "block", text
 
     def test_jwt_shape_blocks(self) -> None:
-        jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"  # noqa: E501
+        jwt = (
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+            + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+            + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        )
         assert self._out(jwt, {"detect_secrets": True}).verdict == "block"
 
     def test_reencoded_secret_in_base64_blocks(self) -> None:
