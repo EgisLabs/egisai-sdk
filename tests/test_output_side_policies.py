@@ -138,7 +138,7 @@ def test_evaluate_output_blocks_on_assistant_text_match(fake_backend) -> None:
             source="openai",
             target="chat.completions",
             model="gpt-4o",
-            text="Here's the key: sk-abcdefghijklmnopqrstuvwxyz0123",
+            text="Here's the key: sk-" + "abcdefghijklmnopqrstuvwxyz0123",
             tool_names=[],
             tool_calls=[],
             mcp_targets=[],

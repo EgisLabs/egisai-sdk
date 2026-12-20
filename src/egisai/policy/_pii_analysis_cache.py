@@ -101,6 +101,33 @@ entries never thrash), ``EGISAI_PII_PARALLEL_WORKERS`` (default
 ``min(4, cpus)``; ``1`` forces sequential chunk analysis), and
 ``EGISAI_PII_MAX_CONCURRENCY`` (default ``cpus``; the process-wide
 ceiling described above).
+
+**Per-entity reuse** (``EGISAI_INCREMENTAL_SCAN``, default on). A pass
+scoped to an explicit entity list is keyed by that list, so when a long
+session's sanitize step meets a new PII type, the key changes and the
+whole transcript is analyzed again for every type, old ones included.
+With the switch on, each chunk also remembers its spans per entity type
+(and per tier, ``ner``/``regex``, and truecase/key-shape mode), so a
+request serves the types already analyzed and runs one pass for the
+missing ones only.
+
+This is exact. Presidio handles each entity type on its own: recognizers
+filter to the requested entities, context enhancement scores one result
+at a time, and duplicate removal compares only results of the same type.
+So the spans of type ``e`` from a pass over any entity set that contains
+``e`` are the spans of a pass over ``e`` alone. The one thing a combined
+pass decides across types is the order of results tied on score, start
+and length, and Presidio leaves that to ``set()`` iteration (a seeded
+string hash, so it varies by process). Results on this path use
+Presidio's own sort key with the entity type as the last tie-break, so
+fresh and assembled results are identical, and both equal today's
+wherever today's order is determined.
+
+Fail closed: a pass that returns a type it was not asked for, an empty
+entity list (Presidio reads it as "everything"), active custom operator
+patterns, or the switch being off all take the original single pass.
+Entries hold digests and spans only, share the TTL and size bound of the
+main cache, and are cleared with it when the analyzer is rebuilt.
 """
 
 from __future__ import annotations
@@ -246,6 +273,10 @@ _lock = threading.Lock()
 _cache: OrderedDict[str, tuple[float, tuple[Span, ...]]] = OrderedDict()
 _hits = 0
 _misses = 0
+#: Per-entity spans: "digest|mode|tier" -> entity -> (stored_at, spans).
+#: Bounded like ``_cache`` (one slot per text), cleared with it.
+_typed: OrderedDict[str, dict[str, tuple[float, tuple[Span, ...]]]] = OrderedDict()
+_typed_counts = {"typed_served": 0, "typed_analyzed": 0, "typed_fallback": 0}
 
 _pool_lock = threading.Lock()
 _pool: ThreadPoolExecutor | None = None
@@ -461,12 +492,172 @@ def _key(text: str, entities: list[str] | None) -> str:
     recognizer") is distinct from any explicit list, hence the
     sentinel rather than an empty join.
     """
-    digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    digest, mode = _digest_and_mode(text)
     scope = "*" if entities is None else ",".join(sorted(entities))
+    return f"{digest}|{scope}|{mode}"
+
+
+def _digest_and_mode(text: str) -> tuple[str, str]:
+    digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
     # Truecasing changes what the model sees, so a span list computed
     # with it on must never answer a lookup with it off (and vice versa).
     mode = "tc" if _truecase_enabled() else "raw"
-    return f"{digest}|{scope}|{mode}"
+    # The API-key recognizer drops placeholders and identifiers only
+    # while ``EGISAI_INCREMENTAL_SCAN`` is on (``_key_shapes``), so spans
+    # from one setting must never answer the other. Off, the key is the
+    # previous one exactly.
+    from egisai.policy import _key_shapes
+
+    if _key_shapes.enabled():
+        mode += "|ks1"
+    return digest, mode
+
+
+def _typed_scope(entities: list[str] | None) -> tuple[str, ...] | None:
+    """Entities to serve per type, or ``None`` for the original single pass."""
+    if not entities:
+        # ``None`` and ``[]`` both mean "every recognizer" to Presidio:
+        # there is no list to split.
+        return None
+    from egisai.policy import _pii_custom, _session_scan
+
+    if not _session_scan.enabled():
+        return None
+    try:
+        if _pii_custom.active():
+            return None
+    except Exception:  # noqa: BLE001 — unsure: original path
+        return None
+    return tuple(sorted(set(entities)))
+
+
+def _canonical(spans: Iterable[Span]) -> tuple[Span, ...]:
+    """Presidio's result order, with the entity type breaking its ties.
+
+    Presidio sorts by ``(-score, start, -length)`` and leaves exact ties
+    in ``set()`` order; see the module docstring.
+    """
+    return tuple(
+        sorted(
+            spans,
+            key=lambda s: (
+                -s.score,
+                s.start,
+                -(s.end - s.start),
+                s.entity_type,
+                s.end,
+                s.context,
+            ),
+        )
+    )
+
+
+def _types_within(spans: Iterable[Span], entities: Iterable[str]) -> bool:
+    wanted = set(entities)
+    return all(span.entity_type in wanted for span in spans)
+
+
+def _supported_entities(analyzer: Any) -> frozenset[str] | None:
+    """Entities some loaded recognizer serves, or ``None`` if unknown."""
+    try:
+        return frozenset(analyzer.get_supported_entities(language="en"))
+    except Exception:  # noqa: BLE001 — unknown shape: original path
+        return None
+
+
+def _typed_store(base: str, entities: Iterable[str], spans: tuple[Span, ...]) -> None:
+    now = time.monotonic()
+    by_type: dict[str, list[Span]] = {}
+    for span in spans:
+        by_type.setdefault(span.entity_type, []).append(span)
+    with _lock:
+        slot = _typed.get(base)
+        if slot is None:
+            slot = {}
+            _typed[base] = slot
+        _typed.move_to_end(base)
+        for entity in entities:
+            slot[entity] = (now, tuple(by_type.get(entity, ())))
+        limit = _max_entries()
+        while len(_typed) > limit:
+            _typed.popitem(last=False)
+
+
+def _analyze_typed(
+    analyzer: Any,
+    *,
+    text: str,
+    entities: tuple[str, ...],
+    need_ner: bool,
+    key: str,
+) -> tuple[Span, ...]:
+    """One text's spans for ``entities``, analyzing only uncached types."""
+    digest, mode = _digest_and_mode(text)
+    base = f"{digest}|{mode}|{'ner' if need_ner else 'regex'}"
+    ttl = _ttl_secs()
+    now = time.monotonic()
+    have: dict[str, tuple[Span, ...]] = {}
+    with _lock:
+        slot = _typed.get(base)
+        if slot is not None:
+            _typed.move_to_end(base)
+            for entity in entities:
+                entry = slot.get(entity)
+                if entry is not None and now - entry[0] <= ttl:
+                    have[entity] = entry[1]
+    missing = [entity for entity in entities if entity not in have]
+
+    if missing:
+        shared = _l2_get(key)
+        if shared is not None:
+            spans = _canonical(shared)
+            if _types_within(spans, entities):
+                _typed_store(base, entities, spans)
+            return spans
+        supported = _supported_entities(analyzer)
+        if supported is None or not supported.intersection(entities):
+            # Unknown registry, or nothing here has a recognizer (Presidio
+            # raises for that): ask the original question, as before.
+            spans = _canonical(
+                _analyze(
+                    analyzer, text=text, entities=list(entities), need_ner=need_ner
+                )
+            )
+            _l2_put(key, spans)
+            return spans
+        # An entity no recognizer serves never yields a span, and a pass
+        # over only such entities would raise where the combined pass
+        # does not: record those as empty without asking.
+        to_run = [entity for entity in missing if entity in supported]
+        fresh = (
+            _analyze(analyzer, text=text, entities=to_run, need_ner=need_ner)
+            if to_run
+            else ()
+        )
+        if not _types_within(fresh, to_run):
+            # A recognizer answered for a type it was not asked about:
+            # the split is not provably exact here, so ask the original
+            # question instead and remember nothing per type.
+            with _lock:
+                _typed_counts["typed_fallback"] += 1
+            spans = _canonical(
+                _analyze(
+                    analyzer, text=text, entities=list(entities), need_ner=need_ner
+                )
+            )
+            _l2_put(key, spans)
+            return spans
+        _typed_store(base, missing, fresh)
+        for entity in missing:
+            have[entity] = tuple(s for s in fresh if s.entity_type == entity)
+
+    with _lock:
+        _typed_counts["typed_served"] += len(entities) - len(missing)
+        _typed_counts["typed_analyzed"] += len(missing)
+    spans = _canonical(span for entity in entities for span in have[entity])
+    if missing:
+        _l2_put(key, spans)
+    return spans
 
 
 def analyze_cached(
@@ -499,6 +690,11 @@ def analyze_cached(
     # equivalent for the recognizers that ran, but a caller that *does*
     # need NER must never be served a NER-less entry.
     key = _key(text, entities) + ("|ner" if need_ner else "|regex")
+    typed = _typed_scope(entities)
+    if typed is not None:
+        # Results on this path are in canonical order (``_canonical``),
+        # so they never share entries with the original path's.
+        key += "|pt1"
     now = time.monotonic()
 
     with _lock:
@@ -524,6 +720,10 @@ def analyze_cached(
         # are.
         spans = _analyze_chunked(
             analyzer, text=text, entities=entities, need_ner=need_ner
+        )
+    elif typed is not None:
+        spans = _analyze_typed(
+            analyzer, text=text, entities=typed, need_ner=need_ner, key=key
         )
     else:
         shared = _l2_get(key)
@@ -815,6 +1015,9 @@ def clear() -> None:
     global _hits, _misses, _l2_hits
     with _lock:
         _cache.clear()
+        _typed.clear()
+        for name in _typed_counts:
+            _typed_counts[name] = 0
         _hits = 0
         _misses = 0
     with _l2_lock:
@@ -831,4 +1034,6 @@ def stats() -> dict[str, int]:
             "misses": _misses,
             "entries": len(_cache),
             "l2_hits": l2_hits,
+            "typed_entries": len(_typed),
+            **_typed_counts,
         }

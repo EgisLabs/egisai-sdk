@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from egisai.policy import (
+    _key_shapes,
     _pii_analysis_cache,
     _pii_custom,
     _pii_loader,
@@ -2316,6 +2317,8 @@ def _scan_with_fallback(
             for m in _AIZA_RE.finditer(text):
                 if shannon_entropy(m.group()) < 3.5:
                     continue
+                if _key_shapes.is_benign(m.group(), text, m.start()):
+                    continue
                 seen.add((m.start(), m.end()))
                 findings.append(
                     PIIFinding(
@@ -2329,6 +2332,8 @@ def _scan_with_fallback(
             raw = m.group()
             entropy = shannon_entropy(raw)
             if entropy < 3.5:
+                continue
+            if _key_shapes.is_benign(raw, text, m.start()):
                 continue
             seen.add((m.start(), m.end()))
             conf = 0.75 + (entropy - 3.5) * 0.1 + _context_boost(
@@ -2349,6 +2354,8 @@ def _scan_with_fallback(
             raw = m.group()
             entropy = shannon_entropy(raw)
             if entropy < 4.5 or len(raw) < 32:
+                continue
+            if _key_shapes.is_benign(raw, text, m.start()):
                 continue
             ctx = _context_boost(text, m.start(), m.end(), "api_key")
             if ctx == 0 and entropy < 5.0:
@@ -2501,6 +2508,8 @@ def _sanitize_with_fallback(
             def _aiza_repl(m: re.Match[str]) -> str:
                 if shannon_entropy(m.group(0)) < 3.5:
                     return m.group(0)
+                if _key_shapes.is_benign(m.group(0), m.string, m.start()):
+                    return m.group(0)
                 rendered = _WORD_PLACEHOLDERS["api_key"]
                 _bump("api_key", rendered)
                 return rendered
@@ -2509,6 +2518,8 @@ def _sanitize_with_fallback(
         def _key_repl(m: re.Match[str]) -> str:
             raw = m.group(0)
             if shannon_entropy(raw) < 3.5:
+                return raw
+            if _key_shapes.is_benign(raw, m.string, m.start()):
                 return raw
             rendered = _WORD_PLACEHOLDERS["api_key"]
             _bump("api_key", rendered)
@@ -2618,12 +2629,16 @@ def _label_redact_with_fallback(
             def _aiza_repl(m: re.Match[str]) -> str:
                 if shannon_entropy(m.group(0)) < 3.5:
                     return m.group(0)
+                if _key_shapes.is_benign(m.group(0), m.string, m.start()):
+                    return m.group(0)
                 return _label_for("api_key")
             text = _AIZA_RE.sub(_aiza_repl, text)
 
         def _key_repl(m: re.Match[str]) -> str:
             raw = m.group(0)
             if shannon_entropy(raw) < 3.5:
+                return raw
+            if _key_shapes.is_benign(raw, m.string, m.start()):
                 return raw
             return _label_for("api_key")
         text = _KEY_RE.sub(_key_repl, text)

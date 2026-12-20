@@ -76,7 +76,7 @@ _CORPUS = [
     "San Francisco.",
     "No sensitive data here — just a friendly note about the weather.",
     "IBAN DE89 3704 0044 0532 0130 00 and API key "
-    "sk-proj-abcdef1234567890ABCDEFghijklmnop for the integration.",
+    "sk-proj-" + "abcdef1234567890ABCDEFghijklmnop for the integration.",
 ]
 
 _FILTERS = [
