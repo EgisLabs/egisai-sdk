@@ -5,9 +5,12 @@ Every test resets the global SDK config + cache so they don't leak.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import os
+import sys
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 import pytest
@@ -37,6 +40,68 @@ skip_without_corpus = pytest.mark.skipif(
     not IN_MONOREPO,
     reason="conformance corpus lives in the monorepo, not the SDK mirror",
 )
+
+
+def _time_scale() -> float:
+    raw = os.environ.get("EGISAI_TEST_TIME_SCALE", "").strip()
+    if raw:
+        try:
+            return max(1.0, float(raw))
+        except ValueError:
+            pass
+    if os.environ.get("CI") or sys.platform == "darwin":
+        return 5.0
+    return 1.0
+
+
+#: How much wider wall-clock budgets are on this host.
+#:
+#: The budgets in this suite are written for a quiet developer machine.
+#: Hosted CI runners, macOS ones above all, are shared and can stall a
+#: single measurement for a second or more: a 1 s budget on a ~90 KB
+#: injection scan failed on macOS / Python 3.11 at 1.098 s. So every
+#: wall-clock assertion goes through :func:`time_budget`, which widens
+#: it 5x on CI and on macOS. ``EGISAI_TEST_TIME_SCALE`` overrides that
+#: (``1`` restores the tight budgets for a local perf check).
+TIME_SCALE = _time_scale()
+
+
+def time_budget(seconds: float, *, below: float | None = None) -> float:
+    """``seconds``, widened by :data:`TIME_SCALE` on noisy hosts.
+
+    ``below`` is the time a broken implementation would take: the sleep
+    a timeout should have cut short, say. The widened budget is capped
+    halfway between ``seconds`` and ``below``, so the assertion still
+    tells a working implementation from a broken one on any host.
+    """
+    budget = seconds * TIME_SCALE
+    if below is not None:
+        budget = min(budget, (seconds + below) / 2)
+    return budget
+
+
+_T = TypeVar("_T")
+
+
+def fastest_of(
+    fn: Callable[[], _T], *, budget: float, runs: int = 3
+) -> tuple[_T, float]:
+    """Run ``fn`` up to ``runs`` times; return its result and best time.
+
+    Stops at the first run inside ``budget``. Taking the fastest run
+    filters out a one-off stall on a shared runner, while a real
+    slowdown (backtracking, an accidental sleep) is slow on every run
+    and still fails.
+    """
+    best = float("inf")
+    result: _T
+    for _ in range(runs):
+        started = time.perf_counter()
+        result = fn()
+        best = min(best, time.perf_counter() - started)
+        if best < budget:
+            break
+    return result, best
 
 
 @pytest.fixture(autouse=True)

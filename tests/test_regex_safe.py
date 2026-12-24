@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 
 import pytest
+from conftest import time_budget
 
 from egisai.policy._regex_safe import (
     DEFAULT_REGEX_TIMEOUT_S,
@@ -188,4 +189,5 @@ def test_layer2_returns_none_when_worker_yields_gil_for_too_long() -> None:
     result = safe_search(_SleepyPattern(), "anything", timeout_s=0.05)  # type: ignore[arg-type]
     elapsed = time.perf_counter() - started
     assert result is None
-    assert elapsed < 1.0, "Layer 2 timeout did not fire"
+    # Without the timeout the call takes the full 2 s sleep.
+    assert elapsed < time_budget(1.0, below=2.0), "Layer 2 timeout did not fire"

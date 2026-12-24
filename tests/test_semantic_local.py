@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
+from conftest import time_budget
 
 from egisai.policy import semantic_local
 from egisai.policy.engine import PolicyContext, PolicyRule, evaluate_policies
@@ -385,7 +386,7 @@ def test_concurrency_p95_stays_bounded() -> None:
     for n in (1, 10, 40, 80):
         with ThreadPoolExecutor(max_workers=n) as pool:
             times = list(pool.map(lambda _: one(), range(n)))
-        assert p95(times) < 2000.0
+        assert p95(times) < time_budget(2.0) * 1000
 
 
 def test_all_escalate_cascade_overhead(monkeypatch: pytest.MonkeyPatch) -> None:
