@@ -11,6 +11,14 @@ import os
 # (it stays in ``_CLOUD_HOSTS`` only as an on-prem refusal, never as a
 # requirement) — see docs/plans/gateway-hostname.md.
 _CLOUD_DEFAULT = "https://gateway.egisai.co"
+# Region a key belongs to, from its tag (``egis_live_<region>_…``). Only
+# used when no base_url / EGISAI_BASE_URL is given; untagged keys (all keys
+# issued before region tagging) and ``us`` keys keep the US default.
+_REGION_GATEWAYS = {
+    "us": "https://gateway.egisai.co",
+    "eu": "https://gateway.eu.egisai.co",
+}
+_KEY_PREFIX = "egis_live_"
 _CLOUD_HOSTS = frozenset(
     {
         # Dedicated machine hostnames (US + EU) — the advertised defaults.
@@ -20,8 +28,11 @@ _CLOUD_HOSTS = frozenset(
         # here so an on-prem build refuses them too.
         "app.egisai.co",
         "www.app.egisai.co",
-        # Madrid / EU deployment — a separate stack sharing this
-        # codebase. Listed so an on-prem build refuses it too.
+        # EU deployment — a separate stack sharing this codebase.
+        # ``eu.app`` is its dashboard host; ``es.app`` is the old name
+        # (now a permanent redirect). Listed so an on-prem build refuses
+        # both.
+        "eu.app.egisai.co",
         "es.app.egisai.co",
     }
 )
@@ -35,12 +46,29 @@ def is_onprem_build() -> bool:
     return bool(__onprem_build__)
 
 
-def resolve_platform_base_url(base_url: str | None) -> str:
+def default_for_key(api_key: str | None) -> str:
+    """Cloud default gateway for a key: ``egis_live_eu_…`` → EU, else US."""
+    key = (api_key or "").strip()
+    if key.startswith(_KEY_PREFIX):
+        rest = key[len(_KEY_PREFIX):]
+        tag, sep, _ = rest.partition("_")
+        if sep and tag in _REGION_GATEWAYS:
+            return _REGION_GATEWAYS[tag]
+    return _CLOUD_DEFAULT
+
+
+def has_explicit_base_url(base_url: str | None) -> bool:
+    return bool((base_url or "").strip() or (os.getenv("EGISAI_BASE_URL") or "").strip())
+
+
+def resolve_platform_base_url(base_url: str | None, api_key: str | None = None) -> str:
     """Return the platform root URL (no ``/v1`` suffix).
 
-    Cloud (public PyPI) builds default to ``https://gateway.egisai.co``
-    — the dedicated machine hostname. ``https://app.egisai.co`` still
-    works when passed explicitly (older SDKs / the PoC customer).
+    Order: ``base_url`` → ``EGISAI_BASE_URL`` → the key's region tag
+    (``egis_live_eu_…`` → ``https://gateway.eu.egisai.co``) →
+    ``https://gateway.egisai.co``. An explicit URL always wins over the
+    tag. ``https://app.egisai.co`` still works when passed explicitly
+    (older SDKs / the PoC customer).
 
     On-prem builds (``egisai.__onprem_build__ is True``) **require**
     ``base_url=…`` or ``EGISAI_BASE_URL`` and refuse the cloud host so a
@@ -72,7 +100,7 @@ def resolve_platform_base_url(base_url: str | None) -> str:
         _check_transport(resolved, onprem=True)
         return resolved.rstrip("/")
 
-    final = (resolved or _CLOUD_DEFAULT).rstrip("/")
+    final = (resolved or default_for_key(api_key)).rstrip("/")
     _check_transport(final, onprem=False)
     return final
 

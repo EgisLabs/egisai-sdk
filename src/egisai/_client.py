@@ -85,14 +85,23 @@ def _resolve_egis_key(api_key: str | None) -> str:
     )
 
 
-def _resolve_gateway_url(base_url: str | None) -> str:
+def _resolve_gateway_url(base_url: str | None, api_key: str | None = None) -> str:
+    """``base_url`` → init()'s explicit URL → the key's region → US default.
+
+    init()'s URL is reused only when it was explicit; one derived from
+    init()'s key tag must not send a Client holding another region's key
+    to the wrong gateway.
+    """
     from egisai._base_url import resolve_platform_base_url
 
     root = base_url
     if not root:
         cfg = get_config_optional()
-        root = cfg.base_url if cfg is not None else None
-    return resolve_platform_base_url(root) + "/v1"
+        if cfg is not None and (
+            getattr(cfg, "base_url_explicit", False) or not api_key or api_key == cfg.api_key
+        ):
+            root = cfg.base_url
+    return resolve_platform_base_url(root, api_key) + "/v1"
 
 
 def _build_inner(
@@ -112,7 +121,8 @@ def _build_inner(
     except ImportError as exc:  # pragma: no cover — exercised via CI matrix
         raise ImportError(_INSTALL_HINT) from exc
 
-    headers: dict[str, str] = {"X-Egis-Api-Key": _resolve_egis_key(api_key)}
+    egis_key = _resolve_egis_key(api_key)
+    headers: dict[str, str] = {"X-Egis-Api-Key": egis_key}
     if agent:
         headers["X-Egis-Agent"] = agent
     extra_headers = openai_kwargs.pop("default_headers", None)
@@ -133,7 +143,7 @@ def _build_inner(
 
     cls = openai.AsyncOpenAI if is_async else openai.OpenAI
     return cls(
-        base_url=_resolve_gateway_url(base_url),
+        base_url=_resolve_gateway_url(base_url, egis_key),
         default_headers=headers,
         **openai_kwargs,
     )
