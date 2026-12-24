@@ -214,6 +214,9 @@ class EgisaiConfig:
     # the backend doesn't advertise it, ``governance`` is forced to
     # "local" at init() and this stays False.
     remote_governance_supported: bool = False
+    # True when base_url came from the caller or EGISAI_BASE_URL (not from
+    # the key's region tag), so a Client built with another key reuses it.
+    base_url_explicit: bool = False
 
 
 _CONFIG: EgisaiConfig | None = None
@@ -286,6 +289,7 @@ def update_config(**fields: object) -> EgisaiConfig:
         "local_pii": _CONFIG.local_pii,
         "decision_timeout_seconds": _CONFIG.decision_timeout_seconds,
         "remote_governance_supported": _CONFIG.remote_governance_supported,
+        "base_url_explicit": _CONFIG.base_url_explicit,
     }
     base.update(fields)
     new = EgisaiConfig(**base)  # type: ignore[arg-type]

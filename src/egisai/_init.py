@@ -453,13 +453,14 @@ def init(
         else:
             resolved_cloud_identity = bool(cloud_identity)
 
-        from egisai._base_url import resolve_platform_base_url
+        from egisai._base_url import has_explicit_base_url, resolve_platform_base_url
 
         cfg = EgisaiConfig(
             api_key=api_key,
             app=app,
             env=env,
-            base_url=resolve_platform_base_url(base_url),
+            base_url=resolve_platform_base_url(base_url, api_key),
+            base_url_explicit=has_explicit_base_url(base_url),
             on_block=on_block,  # type: ignore[arg-type]
             on_pending=on_pending,  # type: ignore[arg-type]
             approval_wait_budget_ms=resolved_budget_ms,

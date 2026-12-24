@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.97.0] — 2026-12-23
+
+### Changed
+
+- **EU keys reach the EU gateway by default.** When no gateway is
+  configured, a key tagged `egis_live_eu_…` now defaults to
+  `https://gateway.eu.egisai.co`. Keys tagged `egis_live_us_…` and untagged
+  keys (every key issued before region tagging) keep
+  `https://gateway.egisai.co`. An explicit `base_url=` or `EGISAI_BASE_URL`
+  always wins over the key's tag. A `Client` built with a different key
+  than `egisai.init()` follows its own key's region unless `init()` was
+  given an explicit URL.
+- On-prem builds are unchanged: they still require `base_url` /
+  `EGISAI_BASE_URL` and refuse the cloud hosts.
+
+---
+
 ## [0.96.0] — 2026-12-19
 
 ### Changed

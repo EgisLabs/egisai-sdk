@@ -86,6 +86,16 @@ def test_eu_host_is_recognized_as_cloud() -> None:
     assert "gateway.eu.egisai.co" in _CLOUD_HOSTS
 
 
+def test_onprem_build_refuses_renamed_eu_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``eu.app.egisai.co`` (the EU dashboard after the es→eu rename) is
+    a cloud host too, so an on-prem build refuses it like ``es.app``."""
+    monkeypatch.setattr(egisai, "__onprem_build__", True)
+    with pytest.raises(RuntimeError, match="must not use the cloud host"):
+        resolve_platform_base_url("https://eu.app.egisai.co")
+
+
 def test_onprem_build_reads_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
