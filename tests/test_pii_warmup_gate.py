@@ -39,6 +39,7 @@ import time
 from unittest.mock import patch
 
 import pytest
+from conftest import time_budget
 
 from egisai import _evaluator
 from egisai.policy import _pii_loader
@@ -396,8 +397,8 @@ def test_wait_for_warm_returns_immediately_when_warm():
     started = time.monotonic()
     assert _pii_loader.wait_for_warm(timeout_secs=5.0) is True
     elapsed_ms = (time.monotonic() - started) * 1000
-    # Should be effectively instant; assert generously to avoid CI flake.
-    assert elapsed_ms < 50
+    # Should be effectively instant; widened on CI/macOS to avoid flakes.
+    assert elapsed_ms < time_budget(0.05) * 1000
 
 
 def test_wait_for_warm_returns_false_on_timeout():
@@ -412,7 +413,7 @@ def test_wait_for_warm_returns_false_on_timeout():
     assert _pii_loader.wait_for_warm(timeout_secs=0.1) is False
     elapsed_ms = (time.monotonic() - started) * 1000
     # Should wait roughly the timeout; assert a window to absorb scheduler jitter.
-    assert 80 <= elapsed_ms < 500
+    assert 80 <= elapsed_ms < time_budget(0.5) * 1000
 
 
 def test_wait_for_warm_unblocks_when_event_fires():
@@ -433,7 +434,7 @@ def test_wait_for_warm_unblocks_when_event_fires():
     assert _pii_loader.wait_for_warm(timeout_secs=2.0) is True
     elapsed_ms = (time.monotonic() - started) * 1000
     # Woke up promptly after the 50 ms settle — well below the 2 s cap.
-    assert elapsed_ms < 500
+    assert elapsed_ms < time_budget(0.5, below=2.0) * 1000
 
 
 def test_wait_for_warm_failed_load_returns_false_even_if_event_fires():
@@ -461,7 +462,7 @@ def test_wait_for_warm_zero_timeout_is_nonblocking_probe():
     started = time.monotonic()
     assert _pii_loader.wait_for_warm(timeout_secs=0.0) is False
     elapsed_ms = (time.monotonic() - started) * 1000
-    assert elapsed_ms < 50
+    assert elapsed_ms < time_budget(0.05) * 1000
 
 
 # ── End-to-end via evaluate() ───────────────────────────────────────

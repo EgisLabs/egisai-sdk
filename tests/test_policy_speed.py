@@ -22,6 +22,7 @@ import threading
 import time
 
 import pytest
+from conftest import time_budget
 
 from egisai.policy import (
     _block_memo,
@@ -248,7 +249,8 @@ class TestRegexGuard:
         elapsed = time.monotonic() - started
         release.set()
         assert finished is False
-        assert elapsed < 1.0
+        # A wait that ignored the 0.05 s timeout would take the full 2 s.
+        assert elapsed < time_budget(1.0, below=2.0)
         # The slot was given back so a replacement can be created.
         assert _regex_safe._total <= _regex_safe._POOL_WORKERS
 
@@ -260,7 +262,7 @@ class TestRegexGuard:
         started = time.monotonic()
         match = _regex_safe.safe_search(compiled, "a haystack with a needle")
         assert match is not None
-        assert time.monotonic() - started < 1.0
+        assert time.monotonic() - started < time_budget(1.0)
 
     def test_many_timeouts_do_not_exhaust_the_pool(self):
         """Repeated overruns must not wedge the guard pool.

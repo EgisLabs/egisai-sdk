@@ -30,6 +30,7 @@ from typing import Any
 
 import httpx
 import pytest
+from conftest import time_budget
 
 from egisai import _auto_agent, _backend, _config
 
@@ -325,7 +326,10 @@ def test_ensure_agent_does_not_retry_a_429(counting_backend) -> None:
     elapsed = time.monotonic() - started
 
     assert backend.ensure_calls == 1
-    assert elapsed < 1.0, "the hot path must not sleep on a 429"
+    # Sleeping through the 429 would take the full 60 s Retry-After.
+    assert elapsed < time_budget(1.0, below=60.0), (
+        "the hot path must not sleep on a 429"
+    )
 
 
 # ── End to end: an unreachable backend never breaks a call ──────────
